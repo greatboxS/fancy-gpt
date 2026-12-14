@@ -125,8 +125,11 @@ class ExecutionStore:
         return ExecutionStatus.model_validate_json(self._path(execution_id).read_text(encoding="utf-8"))
 
     def list_recent(self, limit: int = 20) -> list[ExecutionStatus]:
-        files = sorted(self.root.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
-        return [ExecutionStatus.model_validate_json(path.read_text(encoding="utf-8")) for path in files]
+        # Status filenames are execution IDs; diagnostic sidecars have an
+        # additional suffix and are not ExecutionStatus records.
+        candidates = (path for path in self.root.glob("*.json") if "." not in path.stem)
+        files = sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
+        return [self.load(path.stem) for path in files]
 
 
 class ExecutionCoordinator:

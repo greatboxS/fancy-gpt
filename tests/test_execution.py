@@ -44,6 +44,17 @@ def test_execution_store_preserves_each_raw_response_attempt(tmp_path: Path) -> 
     assert first != second
 
 
+def test_execution_list_recent_excludes_diagnostic_sidecars(tmp_path: Path) -> None:
+    from fancy_gpt.execution import ExecutionStatus, ExecutionStore
+
+    store = ExecutionStore(tmp_path)
+    status = ExecutionStatus(execution_id="exec-real", request_id="req-real",
+        phase=ExecutionPhase.COMPLETE, created_at="now", updated_at="now")
+    store.save(status)
+    store.save_diagnostics(status.execution_id, {"streams": [], "settledBy": "page"})
+    assert store.list_recent(limit=1) == [status]
+
+
 def test_execution_records_failure_before_request_engine_runs(tmp_path: Path) -> None:
     coordinator = ExecutionCoordinator(tmp_path, manager=_Manager(fail_select=True))
     request = RawRequest(mode=RequestMode.REVIEW, objective="Review current code")
