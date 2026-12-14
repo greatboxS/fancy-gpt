@@ -193,6 +193,8 @@ ext.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           // The extension retains its existing in-page submit implementation.
           submitControl: directTransport?.submitControl,
           fillComposer: directTransport?.fillComposer,
+          onPhase: directTransport?.onPhase,
+          verifiedPromptId: directTransport?.verifiedPromptId,
           continuing: Boolean(message.continuing),
           temporary: Boolean(message.temporary),
           isCancelled: () => cancelledJobs.has(String(message.jobId ?? "")),

@@ -33,7 +33,7 @@
 
   function composerHasPrompt(element, prompt) {
     if (!element) return false;
-    const normalize = value => String(value ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").trimEnd();
+    const normalize = value => String(value ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ");
     const expected = normalize(prompt);
     if (!expected) return false;
     // Textareas expose value. ChatGPT and Gemini also render one paragraph
@@ -56,13 +56,85 @@
       (!expected.includes("\n") && normalize(element.textContent) === expected);
   }
 
+  // CDP's host poll clock drives pre-submit waits too. Page timers can be
+  // heavily throttled when the remote desktop is disconnected/minimized.
+  function sleep(ms) {
+    const transport = globalThis.FancyGPTDirectTransport;
+    return transport?.wait ? transport.wait(ms) : new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  // A resumed page must have materialized some history before the new
+  // turn's baseline is taken. Require a stable, nonempty identity sequence.
+  async function settleHistory(readIds, deadline, label) {
+    let last = null, stableSince = 0;
+    return deadline.wait(() => {
+      const ids = readIds();
+      if (!ids.length) { last = null; return null; }
+      const signature = JSON.stringify(ids);
+      if (signature !== last) {
+        last = signature;
+        stableSince = Date.now();
+        return null;
+      }
+      return Date.now() - stableSince >= 1200 ? ids : null;
+    }, 20000, label + " conversation history did not stabilize");
+  }
+
+  async function prepareNativeComposer(prompt, deadline, getComposer, getSend, selectors, options, label) {
+    // Input can be safely retried only before any click, and only when the
+    // composer was replaced or emptied. Never overwrite an unexpected draft.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      options.onPhase?.("composer-discovery");
+      let target = await deadline.wait(getComposer, 20000, label + " editable composer unavailable");
+      const cancelled = () => {
+        if (options.isCancelled?.()) throw new Error(label + " cancelled before submission");
+      };
+      cancelled();
+      if (!composerHasPrompt(target, prompt)) {
+        const existing = String(target.value ?? target.textContent ?? "");
+        if (existing.trim()) throw new Error(label + " composer already contains unexpected text; refusing overwrite");
+        options.onPhase?.("input");
+        let fillError = null;
+        try { await options.fillComposer(target, prompt, selectors); }
+        catch (error) { fillError = error; }
+        // A native action may return an error after the editor received all
+        // input. Read the current DOM first, not an unconditional refill.
+        options.onPhase?.("verify-input");
+        try {
+          target = await deadline.wait(() => {
+            cancelled();
+            const current = getComposer();
+            return composerHasPrompt(current, prompt) ? current : null;
+          }, 6000, label + " composer did not retain the complete prompt");
+        } catch (error) {
+          const current = getComposer();
+          const text = String(current?.value ?? current?.textContent ?? "");
+          if (attempt === 0 && !text.trim() && deadline.remainingMs() > 0) continue;
+          throw new Error(label + " input verification failed" + (fillError ? ": " + fillError.message : ": " + error.message));
+        }
+      }
+      // Send may be disabled while the app parses a large document. This is
+      // not permission to overwrite a verified prompt and restart hydration.
+      options.onPhase?.("wait-send");
+      const ready = await deadline.wait(() => {
+        cancelled();
+        const current = getComposer();
+        if (!composerHasPrompt(current, prompt)) return null;
+        const send = getSend(current);
+        return send ? {composer: current, send} : null;
+      }, 15000, label + " verified prompt but Send did not become actionable");
+      return ready;
+    }
+    throw new Error(label + " composer lost input before submission");
+  }
+
   async function waitFor(getter, timeoutMs, message) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const value = getter();
       if (value) return value;
       const remaining = deadline - Date.now();
-      if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(200, remaining)));
+      if (remaining > 0) await sleep(Math.min(200, remaining));
     }
     throw new Error(message);
   }
@@ -610,6 +682,9 @@
     firstVisible,
     firstEnabled,
     composerHasPrompt,
+    prepareNativeComposer,
+    settleHistory,
+    sleep,
     waitFor,
     createDeadline,
     findButtonByText,

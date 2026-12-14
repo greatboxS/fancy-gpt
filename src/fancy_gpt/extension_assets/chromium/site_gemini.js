@@ -11,6 +11,7 @@
          observeText, createCompletionGate, createActivityWaiter} = kit;
 
   const SELECTORS = {
+    nativeComposer: ['rich-textarea .ql-editor[contenteditable="true"][role="textbox"]', 'div[contenteditable="true"][role="textbox"]'],
     composer: [
       'rich-textarea div[contenteditable="true"]',
       'div[contenteditable="true"][role="textbox"]',
@@ -112,6 +113,41 @@
     return text || null;
   }
 
+  function queryTurns() {
+    return [...document.querySelectorAll("user-query")].map(query => {
+      const container = query.closest(".conversation-container");
+      const text = query.querySelector(".query-text");
+      return {id: container?.getAttribute("id") || null, container, query, text};
+    }).filter(x => x.text);
+  }
+
+  function submittedQuery(previousIds, previousNodes, prompt) {
+    const normalize = text => String(text ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").trim();
+    const turns = queryTurns();
+    const isHistory = x => previousIds.has(x.id) || previousNodes.has(x.query);
+    const lastKnown = turns.findLastIndex(isHistory);
+    if ((previousIds.size || previousNodes.size) && lastKnown < 0) return null;
+    const matches = turns.slice(lastKnown + 1).filter(x => {
+      if (isHistory(x)) return false;
+      const lines = [...x.text.querySelectorAll(".query-text-line")];
+      const text = lines.length ? lines.map(line => line.textContent).join("\n") : x.text.textContent;
+      return normalize(text) === normalize(prompt);
+    });
+    if (matches.length > 1) throw new Error("ambiguous Gemini submitted query");
+    return matches[0] ?? null;
+  }
+
+  function responseInQueryTurn(turn) {
+    // An optimistic query may be rendered before the server assigns an ID.
+    // It proves the page took the input, but does not authorize returning an
+    // unbound answer or the previous conversation's text.
+    if (!turn?.id) return null;
+    const model = turn.container?.querySelector("model-response");
+    if (!model) return null;
+    const content = model.querySelector("message-content") ?? model;
+    return readWithoutChrome(content) || null;
+  }
+
   async function settledResponseCount(continuing, deadline) {
     if (!continuing) return responseNodes().length;
     // Gemini hydrates an existing thread after the composer becomes available.
@@ -137,7 +173,7 @@
       } else if (Date.now() - stableSince >= 1500) {
         return count;
       }
-      await new Promise(resolve => setTimeout(resolve, Math.min(200, deadline.remainingMs())));
+      await kit.sleep(Math.min(200, deadline.remainingMs()));
     }
     return responseNodes().length;
   }
@@ -146,7 +182,7 @@
     if (location.hostname !== "gemini.google.com") {
       return {ok: false, reason: "unexpected-host", build: kit.build};
     }
-    const composer = firstVisible(SELECTORS.composer);
+    const composer = firstVisible(globalThis.FancyGPTDirectTransport ? SELECTORS.nativeComposer : SELECTORS.composer);
     return {
       ok: Boolean(composer),
       reason: composer ? "ready" : "composer-unavailable",
@@ -160,17 +196,33 @@
     }
     const deadline = kit.createDeadline(timeoutMs, "Gemini");
     const waitWithinDeadline = deadline.wait;
-    const composer = await waitWithinDeadline(
-      () => firstVisible(SELECTORS.composer), 20000, "Gemini composer unavailable; sign in first",
-    );
-    const baselineCount = await settledResponseCount(Boolean(options.continuing), deadline);
+    const nativeSubmit = typeof options?.submitControl === "function";
+    const composerSelectors = nativeSubmit ? SELECTORS.nativeComposer : SELECTORS.composer;
+    const getComposer = () => firstVisible(composerSelectors);
+    const composer = await waitWithinDeadline(getComposer, 20000, "Gemini composer unavailable; sign in first");
+    let baselineCount;
+    if (nativeSubmit && options.continuing) {
+      options.onPhase?.("history");
+      await kit.settleHistory(() => queryTurns().map(x => x.id).filter(Boolean), deadline, "Gemini");
+      baselineCount = responseNodes().length;
+    } else {
+      baselineCount = await settledResponseCount(Boolean(options.continuing), deadline);
+    }
 
     // An established editor drops a single write, so keep writing until the send
     // control appears -- that control is the only reliable acknowledgement that
     // the editor accepted the text.
     let send = null;
     let target = composer;
-    for (let attempt = 0; attempt < 6 && !send && deadline.remainingMs() > 0; ++attempt) {
+    if (nativeSubmit) {
+      const ready = await kit.prepareNativeComposer(prompt, deadline, getComposer,
+        current => firstEnabled(SELECTORS.send, current.closest("form") ?? document) ?? firstEnabled(SELECTORS.send),
+        composerSelectors, options, "Gemini");
+      target = ready.composer;
+      send = ready.send;
+      baselineCount = responseNodes().length;
+    }
+    for (let attempt = 0; !nativeSubmit && attempt < 6 && !send && deadline.remainingMs() > 0; ++attempt) {
       target = firstVisible(SELECTORS.composer) || composer;
       if (options.fillComposer) await options.fillComposer(target, prompt, SELECTORS.composer);
       else setComposer(target, prompt);
@@ -203,14 +255,43 @@
         }),
       );
     }
+    const previousQueries = queryTurns();
+    const previousQueryIds = new Set(previousQueries.map(x => x.id).filter(Boolean));
+    const previousQueryNodes = new Set(previousQueries.map(x => x.query));
+    let submittedQueryId = null;
+    const currentQuery = () => {
+      const match = submittedQuery(previousQueryIds, previousQueryNodes, prompt);
+      if (match?.id) {
+        if (submittedQueryId && submittedQueryId !== match.id) throw new Error("Gemini query identity changed");
+        submittedQueryId = match.id;
+      }
+      return match;
+    };
     const beforeNetwork = options.networkActivityAt?.() ?? null;
     const stopBefore = Boolean(firstVisible(SELECTORS.stop));
-    if (options.submitControl) await options.submitControl(send, SELECTORS.send, target, SELECTORS.composer);
+    if (nativeSubmit) {
+      options.onPhase?.("submit");
+      await options.submitControl(send, SELECTORS.send, target, composerSelectors);
+      options.onPhase?.("confirm-submit");
+    }
     else send.click();
+    const confirmStartedAt = Date.now();
     const accepted = await waitWithinDeadline(() => {
-      const current = firstVisible(SELECTORS.composer);
+      if (nativeSubmit) {
+        const query = currentQuery();
+        if (query) return query.id ? "user-query" : "pending-user-query";
+        // If the editor still retains our complete prompt after a bounded
+        // period, report the ambiguous submit rather than resending it.
+        // If the editor cleared and the page is creating the conversation,
+        // do not prematurely consume the user's remaining turn budget.
+        if (Date.now() - confirmStartedAt >= 30000 && composerHasPrompt(getComposer(), prompt)) {
+          throw new Error("Gemini submit uncertain: composer still retains the prompt");
+        }
+        return null;
+      }
+      const current = getComposer();
       const cleared = Boolean(current) && !String(current.value ?? current.textContent ?? "").trim();
-      if (responseNodes().length > baselineCount) return "new-response";
+      if (responseNodes().length > baselineCount && !nativeSubmit) return "new-response";
       if (!stopBefore && firstVisible(SELECTORS.stop) && cleared) return "stop-and-cleared";
       const network = options.networkActivityAt?.() ?? null;
       if (network != null && (beforeNetwork == null || network > beforeNetwork) && cleared) return "network-and-cleared";
@@ -218,8 +299,11 @@
       // actual response/generation evidence, not merely an empty editor.
       if (!options.submitControl && (cleared || isGenerating())) return "legacy-page-activity";
       return null;
-    }, options.submitControl ? 12000 : 5000, "Gemini submission produced no positive evidence");
+    // A cleared editor is not acceptance, but a delayed pending query
+    // should get the rest of the caller's existing absolute turn budget.
+    }, nativeSubmit ? deadline.remainingMs() : 5000, "Gemini submission produced no positive evidence");
     options?.onSubmitted?.({evidence: accepted});
+    options.onPhase?.("response");
 
     // Give up on inactivity rather than elapsed time: a long reasoning turn
     // can legitimately outrun any fixed deadline, and the page is the thing
@@ -230,6 +314,7 @@
     let lastActivityAt = Date.now();
     let lastNetworkActivityAt = null;
     let lastSeenText = null;
+    const readReply = () => nativeSubmit ? responseInQueryTurn(currentQuery()) : latestResponseText(baselineCount);
     let lastReported = null;
     const gate = createCompletionGate({stabilityMs: options?.completionStabilityMs ?? 1200});
     const activity = createActivityWaiter();
@@ -243,7 +328,7 @@
     // automation window is hidden.
     const stopObserving = onProgress
       ? observeText(
-          () => latestResponseText(baselineCount),
+          readReply,
           text => { lastReported = text; onProgress(text); },
         )
       : null;
@@ -259,14 +344,14 @@
         const stopped = stopGeneration(SELECTORS.stop);
         release();
         return {
-          text: latestResponseText(baselineCount) ?? "",
-          responseIdentity: `gemini-response-${baselineCount + 1}`,
+          text: readReply() ?? "",
+          responseIdentity: submittedQueryId ? "gemini-query-" + submittedQueryId : "gemini-response-" + (baselineCount + 1),
           conversationId: currentConversationId(),
           cancelled: true,
           stoppedGeneration: stopped,
         };
       }
-      const text = latestResponseText(baselineCount);
+      const text = readReply();
       // The stop control also vanishes between a search or tool phase and the
       // text that follows, so its absence alone must not end the turn.
       const active = isGenerating();
@@ -281,18 +366,19 @@
         && Number.isFinite(finishedAt.at)
         && Date.now() - finishedAt.at >= (options?.streamFinishGraceMs ?? 1200);
       const pageSettled = gate.observe({text, active, hasResponse});
-      if (pageSettled || streamSaysDone) {
+      if (pageSettled || (!nativeSubmit && streamSaysDone)) {
         maxEvaluateMs = Math.max(maxEvaluateMs, Date.now() - evaluateStartedAt);
         const diagnostics = {
           ticksReceived: tickCount, loopIterations,
           maxEvaluateMs, waiter: activity.stats(), completionCandidateAgeMs: gate.candidateAgeMs,
+          anchoredResponse: Boolean(submittedQueryId),
         };
         release();
         return {
           text: text ?? "",
-          responseIdentity: `gemini-response-${baselineCount + 1}`,
+          responseIdentity: submittedQueryId ? "gemini-query-" + submittedQueryId : "gemini-response-" + (baselineCount + 1),
           conversationId: currentConversationId(),
-          diagnostics: {...diagnostics, settledBy: pageSettled ? "page" : "stream"},
+          diagnostics: {...diagnostics, submitEvidence: accepted, settledBy: pageSettled ? "page" : "stream"},
         };
       }
       maxEvaluateMs = Math.max(maxEvaluateMs, Date.now() - evaluateStartedAt);

@@ -119,6 +119,14 @@ def _best_reading(site: str, response) -> str:
     )
     if decoded is None or not decoded.trustworthy:
         return page_text
+    # A DOM-bound turn is authoritative for identity. A complete stream may
+    # still belong to another message. Preserve richer stream formatting only
+    # when its decoded assistant identity agrees with the bound DIL root.
+    if diagnostics.get("anchoredResponse") and diagnostics.get("nativeSubmission"):
+        identity = str(getattr(response, "response_identity", "") or "")
+        if not (site == "chatgpt" and identity.startswith("dil:")
+                and decoded.message_id == identity.removeprefix("dil:")):
+            return page_text
     return decoded.text
 
 
@@ -236,7 +244,8 @@ class ChatGPTWebAutomationProvider:
             )
         site = str(request.metadata.get("site") or "chatgpt")
         site_health = getattr(self.driver, "site_health", None)
-        if callable(site_health) and site not in self.site_health_checked:
+        if (callable(site_health) and site not in self.site_health_checked
+                and not getattr(self.driver, "validates_site_on_turn", False)):
             try:
                 _shared_site_health(self, site, site_health)
             except SiteHealthUnsupported:

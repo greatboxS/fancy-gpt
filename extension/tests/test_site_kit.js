@@ -67,6 +67,33 @@ async function main() {
     assert(!k.composerHasPrompt(editor, "head  codeend"), "paragraph boundaries cannot disappear");
   });
 
+  await test("native preparation does not refill a complete prompt after fill error", async () => {
+    loadAdapters([]);
+    const k = globalThis.FancyGPTSiteKit;
+    const composer = new StubElement("div", {contentEditable: "true"});
+    const send = new StubElement("button", {});
+    let fills = 0, polls = 0;
+    const ready = await k.prepareNativeComposer("synthetic input", k.createDeadline(2000),
+      () => composer, () => ++polls > 2 ? send : null, ["div"], {
+        fillComposer: async (el, text) => { fills++; el.setText(text); throw new Error("late fill timeout"); },
+      }, "test");
+    assertEqual(fills, 1, "do not refill completed text");
+    assert(ready.send === send && ready.composer === composer, "wait for the real control");
+  });
+
+  await test("native preparation refuses to overwrite an unexpected draft", async () => {
+    loadAdapters([]);
+    const k = globalThis.FancyGPTSiteKit;
+    const composer = new StubElement("div", {text: "unrelated draft"});
+    let fills = 0, error;
+    try {
+      await k.prepareNativeComposer("new prompt", k.createDeadline(1000), () => composer,
+        () => null, ["div"], {fillComposer: async () => { fills++; }}, "test");
+    } catch (caught) { error = caught; }
+    assert(error && /unexpected text/.test(error.message), "explicit draft error");
+    assertEqual(fills, 0, "never overwrite");
+  });
+
   await test("firstVisible skips hidden elements", () => {
     loadAdapters([]);
     const hidden = new StubElement("button", {"data-testid": "send-button"});

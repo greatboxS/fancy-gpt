@@ -338,3 +338,14 @@ def test_done_sentinel_does_not_make_an_in_progress_message_trustworthy():
     page = '{"type":"message","text":"complete"}'
     diagnostics = {"streams": [{"path": "/backend-api/f/conversation", "events": capture}]}
     assert _best_reading("chatgpt", _Reply(page, diagnostics)) == page
+
+
+def test_anchored_native_reply_is_not_overridden_by_an_unbound_stream():
+    from fancy_gpt.providers.web_automation import _best_reading
+
+    reply = _Reply("current bound response", {
+        **_captures(GEMINI_BODY),
+        "anchoredResponse": True,
+        "nativeSubmission": {"submissionAccepted": True},
+    })
+    assert _best_reading("gemini", reply) == "current bound response"

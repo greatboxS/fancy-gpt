@@ -124,9 +124,18 @@ async function main() {
           assert(target === composer && selectors.length && inputSelectors.length, "site owns locator selection");
           clicks++;
           if (site === "glm") composer.value = ""; else composer.setText("");
-          setTimeout(() => document.body.append(site === "glm" ?
-            new StubElement("div", {class: "markdown", text: "Native reply"}) :
-            new StubElement("model-response", {text: "Native reply"})), 50);
+          setTimeout(() => {
+            if (site === "glm") {
+              document.body.append(new StubElement("div", {class: "markdown", text: "Native reply"}));
+            } else {
+              const container = new StubElement("div", {class: "conversation-container", id: "synthetic-turn"});
+              const query = new StubElement("user-query");
+              query.append(new StubElement("div", {class: "query-text", text: "NATIVE-PROMPT"}));
+              container.append(query);
+              document.body.append(container);
+              setTimeout(() => container.append(new StubElement("model-response", {text: "Native reply"})), 100);
+            }
+          }, 50);
         },
         onSubmitted: () => { accepted++; },
       });
@@ -155,6 +164,37 @@ async function main() {
       assertEqual(accepted, 0, "must not report submitted");
     });
   }
+
+  await test("gemini accepts pending user query but waits for bound response", async () => {
+    loadAdapters(["site_gemini.js"], "gemini.google.com");
+    const composer = new StubElement("div", {contentEditable:"true", role:"textbox"});
+    const send = new StubElement("button", {class:"send-button"});
+    document.body.append(composer); document.body.append(send);
+    let submittedAt = null, confirmed = null, clicks = 0;
+    const result = await globalThis.FancyGPTSites.gemini.executeTurn("PENDING-PROMPT", 4000, null, {
+      fillComposer: async (el, text) => el.setText(text),
+      submitControl: async () => {
+        clicks++; composer.setText(""); submittedAt = Date.now();
+        const root = new StubElement("div", {class:"conversation-container"});
+        const query = new StubElement("user-query");
+        query.append(new StubElement("div", {class:"query-text", text:"PENDING-PROMPT"}));
+        root.append(query); document.body.append(root);
+        // A pending model node, even with text, cannot complete before
+        // the actual conversation container has an ID.
+        const model = new StubElement("model-response", {text:"PREMATURE"});
+        root.append(model);
+        setTimeout(() => {
+          assert(confirmed && confirmed.evidence === "pending-user-query", "pending query was observed");
+          model.setText("BOUND");
+          root.setAttribute("id", "assigned-turn");
+        }, 450);
+      },
+      onSubmitted: evidence => { confirmed = evidence; },
+    });
+    assertEqual(result.text,"BOUND","response waits for stable identity");
+    assertEqual(result.responseIdentity,"gemini-query-assigned-turn","bind official container");
+    assertEqual(clicks,1,"no duplicate submit");
+  });
 
   // -- MCP-only adapters: site_extra.js, site_grok.js, site_kimi.js,
   // site_glm.js --------------------------------------------------------------
@@ -298,15 +338,81 @@ async function main() {
       fillComposer: async (element, prompt) => { fills++; element.setText(prompt); },
       submitControl: async element => {
         submits++; element.click(); composer.setText("");
-        setTimeout(() => document.body.append(new StubElement("div", {
-          "data-dil-response": "", "data-dil-message-id": "new-message", text: "DIL reply.",
-        })), 50);
+        setTimeout(() => {
+          const turn = new StubElement("div", {"data-content-search-turn-key":"new-turn"});
+          const accepted = new StubElement("div", {"data-accepted-prompt-id":"new-prompt"});
+          const bubble = new StubElement("div", {"data-user-message-bubble":""});
+          bubble.append(new StubElement("div", {"data-search-result-target":"", text:"PROMPT-DIL"}));
+          accepted.append(bubble);
+          turn.append(accepted);
+          turn.append(new StubElement("div", {"data-dil-response":"", "data-dil-message-id":"new-message", text:"DIL reply."}));
+          document.body.append(turn);
+        }, 50);
       },
     });
     assertEqual(result.responseIdentity, "dil:new-message", "bind only the new DIL response");
     assertEqual(result.text, "DIL reply.", "return DIL text without JSON");
     assertEqual(fills, 1, "native fill only once");
     assertEqual(submits, 1, "native click only once");
+  });
+
+  await test("chatgpt matches a collapsed long user bubble by observed request identity", async () => {
+    loadAdapters(["site_chatgpt.js"]);
+    const {composer} = chatgptPage();
+    const prompt = "prefix-" + "long input ".repeat(2000);
+    let observed = null;
+    const result = await globalThis.FancyGPTSites.chatgpt.executeTurn(prompt, 5000, null, {
+      fillComposer: async (el, text) => el.setText(text),
+      verifiedPromptId: () => observed,
+      submitControl: async () => {
+        composer.setText("");
+        observed = "matched-user";
+        const turn = new StubElement("div", {"data-content-search-turn-key":"turn"});
+        const accepted = new StubElement("div", {"data-accepted-prompt-id":"matched-user"});
+        const bubble = new StubElement("div", {"data-user-message-bubble":""});
+        bubble.append(new StubElement("div", {"data-search-result-target":"", text:prompt.slice(0,100)}));
+        accepted.append(bubble);
+        turn.append(accepted);
+        turn.append(new StubElement("div", {"data-dil-response":"", "data-dil-message-id":"reply",text:"DONE"}));
+        document.body.append(turn);
+      },
+    });
+    assertEqual(result.text, "DONE", "bind only the verified user ID even when DOM text is truncated");
+  });
+
+  await test("chatgpt native resume ignores late historical DIL turns", async () => {
+    loadAdapters(["site_chatgpt.js"]);
+    const {composer} = chatgptPage();
+    function dilTurn(id, prompt, reply) {
+      const root = new StubElement("div", {"data-content-search-turn-key":id});
+      const accepted = new StubElement("div", {"data-accepted-prompt-id":id});
+      const bubble = new StubElement("div", {"data-user-message-bubble":""});
+      bubble.append(new StubElement("div", {"data-search-result-target":"", text:prompt}));
+      accepted.append(bubble);
+      root.append(accepted);
+      if (reply) root.append(new StubElement("div", {"data-dil-response":"", "data-dil-message-id":id+"-reply", text:reply}));
+      document.body.append(root);
+      return root;
+    }
+    // A repeated identical prompt from history must not qualify as new.
+    dilTurn("known", "NEW-PROMPT", "EARLIER");
+    let clicks = 0;
+    const result = await globalThis.FancyGPTSites.chatgpt.executeTurn("NEW-PROMPT", 5000, null, {
+      continuing:true,
+      fillComposer: async (el, prompt) => el.setText(prompt),
+      submitControl: async () => {
+        clicks++;
+        composer.setText("");
+        setTimeout(() => dilTurn("old", "OLD-PROMPT", "Stored."), 30);
+        setTimeout(() => {
+          const root = dilTurn("new", "NEW-PROMPT", null);
+          setTimeout(() => root.append(new StubElement("div", {"data-dil-response":"", "data-dil-message-id":"new-reply",text:"CURRENT"})), 150);
+        }, 250);
+      },
+    });
+    assertEqual(result.text, "CURRENT", "historical response must never settle the new turn");
+    assertEqual(result.responseIdentity, "dil:new-reply", "bind the matching accepted user prompt");
+    assertEqual(clicks, 1, "one submit");
   });
 
   await test("chatgpt reads message content without turn action labels", async () => {

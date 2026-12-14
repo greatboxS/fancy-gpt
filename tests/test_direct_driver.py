@@ -14,6 +14,10 @@ class Page:
         self.cancelled = False
         self.result = result or {"ok": True, "text": "Plain Markdown.", "responseIdentity": "bound"}
         self.script = None
+        self.listeners = {}
+
+    def on(self, name, listener):
+        self.listeners[name] = listener
 
     def add_init_script(self, *, script):
         self.script = script
@@ -197,3 +201,84 @@ def test_native_actions_validate_current_composer_and_click_once(changed):
             assert any(a[0] == "done" and a[1] and "composer changed" in a[1] for a in actions)
     finally:
         d.stop()
+
+
+def test_direct_provider_does_not_open_a_separate_health_tab():
+    from fancy_gpt.providers.web_automation import ChatGPTWebAutomationProvider
+    from fancy_gpt.models import ModelRequest
+
+    rt = Runtime()
+    d = DirectBrowserDriver(rt, endpoint="local")
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("normal direct request must not open a health probe tab")
+    d.site_health = unexpected_probe
+    p = ChatGPTWebAutomationProvider(d, timeout_s=5)
+    p.start()
+    try:
+        result = p.execute(ModelRequest(request_id="one-tab", stage="focused",
+            title="synthetic", prompt="hello", response_schema={}, metadata={"site":"chatgpt"}))
+        assert result.raw_text == "Plain Markdown."
+        assert len(rt.pages) == 1
+        assert rt.pages[0].closed
+    finally:
+        p.stop()
+
+
+def test_native_driver_fences_duplicate_click_after_uncertain_action():
+    rt = Runtime()
+    d = DirectBrowserDriver(rt, endpoint="local")
+    d.start()
+    turn = d.begin_turn(request_id="r", stage="focused", site="chatgpt")
+    page = rt.pages[0]
+    pending = {"clickPending": True, "actionKind": "click", "selector": "button:visible",
+               "composerSelector": "#editor:visible"}
+    snapshots = iter([pending, pending, {"result":{"ok":False,"error":"uncertain submit"}}])
+    real_clicks, errors = [], []
+    original_evaluate = page.evaluate
+    def evaluate(expr, arg=None):
+        if ".poll(" in expr:
+            return next(snapshots)
+        if ".clickDone(" in expr:
+            errors.append(arg)
+            return None
+        return original_evaluate(expr, arg)
+    class Locator:
+        def click(self, **kwargs):
+            if not kwargs.get("trial"):
+                real_clicks.append(1)
+                raise TimeoutError("uncertain native click")
+        def evaluate(self, *args, **kwargs):
+            return True
+    page.evaluate = evaluate
+    page.locator = lambda _: Locator()
+    d.submit(turn, "hello")
+    try:
+        with pytest.raises(RuntimeError, match="uncertain submit"):
+            d.wait_for_response(turn, timeout_s=5)
+        assert len(real_clicks) == 1
+        assert any("refusing a second native submit" in err for err in errors if err)
+    finally:
+        d.stop()
+
+
+def test_observed_chatgpt_prompt_id_requires_exact_browser_post():
+    import json
+    from types import SimpleNamespace
+    from fancy_gpt.browser.direct_driver import _observed_chatgpt_prompt_id
+
+    prompt = "line 1\n  line 2"
+    ident = "12345678-abcd-1234-1234-123456789abc"
+    request = SimpleNamespace(
+        url="https://chatgpt.com/backend-api/f/conversation", method="POST",
+        post_data=json.dumps({"messages": [{"id": ident, "author": {"role": "user"},
+                                             "content": {"parts": [prompt]}}]}),
+    )
+    assert _observed_chatgpt_prompt_id(request, prompt) == ident
+    assert _observed_chatgpt_prompt_id(request, "line 1") is None
+    assert _observed_chatgpt_prompt_id(request, prompt + "\n") == ident
+    assert _observed_chatgpt_prompt_id(request, "line 1\n line 2") is None
+    request.url = "https://example.com/backend-api/f/conversation"
+    assert _observed_chatgpt_prompt_id(request, prompt) is None
+    request.url = "https://chatgpt.com/backend-api/f/conversation"
+    request.method = "GET"
+    assert _observed_chatgpt_prompt_id(request, prompt) is None

@@ -7,6 +7,9 @@
          observeText, createCompletionGate, createActivityWaiter, watchVisibility} = kit;
 
   const SELECTORS = {
+    // The pending-home-input textarea is a hydration placeholder. It is
+    // not the model composer and will be removed when the app starts.
+    nativeComposer: ["#prompt-textarea", 'main [contenteditable="true"][role="textbox"]'],
     composer: ["#prompt-textarea", 'main [contenteditable="true"][role="textbox"]', "textarea", '[contenteditable="true"]'],
     send: ['button[data-testid="send-button"]', 'button[aria-label*="Send"]'],
     stop: ['button[data-testid="stop-button"]', 'button[aria-label*="Stop"]'],
@@ -93,10 +96,19 @@
     return null;
   }
 
-  function newestSubmittedUserTurnId(baseline) {
-    const freshUsers = turnElements().filter(turn => {
+  function newestSubmittedUserTurnId(baseline, prompt = null) {
+    const turns = turnElements();
+    const lastKnown = prompt == null ? -1 : turns.findLastIndex(t => baseline.has(turnId(t)));
+    if (prompt != null && baseline.size && lastKnown < 0) return null;
+    const freshUsers = turns.slice(lastKnown + 1).filter(turn => {
       const id = turnId(turn);
-      return Boolean(id) && !baseline.has(id) && turnRole(turn) === "user";
+      if (!id || baseline.has(id) || turnRole(turn) !== "user") return false;
+      if (prompt == null) return true;
+      const content = turn.matches?.('[data-message-author-role="user"]')
+        ? turn : turn.querySelector('[data-message-author-role="user"]');
+      const normalize = value => String(value ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").trim();
+      return normalize(content?.textContent) === normalize(prompt)
+        || normalize(content?.innerText) === normalize(prompt);
     });
     return freshUsers.length ? turnId(freshUsers[freshUsers.length - 1]) : null;
   }
@@ -132,6 +144,30 @@
     return null;
   }
 
+  // A DIL turn owns both the accepted user prompt and its assistant
+  // response. A response root alone is not evidence of a newly sent turn:
+  // hydration can materialize arbitrarily many historical responses.
+  function acceptedPrompts() {
+    return [...document.querySelectorAll("[data-accepted-prompt-id]")]
+      .map(node => ({
+        id: node.getAttribute("data-accepted-prompt-id"),
+        node,
+        container: node.closest("[data-content-search-turn-key]"),
+        text: node.querySelector("[data-user-message-bubble]")?.querySelector("[data-search-result-target]"),
+      })).filter(x => x.id && x.container);
+  }
+
+  function acceptedPromptAnchor(previousIds, prompt, verifiedId = null) {
+    const normalize = text => String(text ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").trim();
+    const turns = acceptedPrompts();
+    const lastKnown = turns.findLastIndex(x => previousIds.has(x.id));
+    if (previousIds.size && lastKnown < 0) return null;
+    const candidates = turns.slice(lastKnown + 1).filter(x => !previousIds.has(x.id)
+      && (verifiedId ? x.id === verifiedId : x.text && normalize(x.text.textContent) === normalize(prompt)));
+    if (candidates.length > 1) throw new Error("ambiguous ChatGPT accepted prompt");
+    return candidates[0] ?? null;
+  }
+
   function currentConversationId() {
     const match = location.pathname.match(/^\/c\/([a-zA-Z0-9-]+)/);
     return match ? match[1] : null;
@@ -139,7 +175,7 @@
 
   async function healthCheck() {
     if (location.hostname !== "chatgpt.com") return {ok: false, reason: "unexpected-host", build: kit.build};
-    const composer = firstVisible(SELECTORS.composer);
+    const composer = firstVisible(globalThis.FancyGPTDirectTransport ? SELECTORS.nativeComposer : SELECTORS.composer);
     return {
       ok: Boolean(composer),
       reason: composer ? "ready" : "composer-unavailable",
@@ -151,9 +187,14 @@
     if (location.hostname !== "chatgpt.com") throw new Error("FancyGPT ChatGPT adapter loaded on unexpected host");
     const deadline = kit.createDeadline(timeoutMs, "ChatGPT");
     const waitWithinDeadline = deadline.wait;
-    const composer = await waitWithinDeadline(
-      () => firstVisible(SELECTORS.composer), 20000, "ChatGPT composer unavailable; sign in first"
-    );
+    const nativeSubmit = typeof options?.submitControl === "function";
+    const composerSelectors = nativeSubmit ? SELECTORS.nativeComposer : SELECTORS.composer;
+    const getComposer = () => firstVisible(composerSelectors);
+    const composer = await waitWithinDeadline(getComposer, 20000, "ChatGPT composer unavailable; sign in first");
+    if (nativeSubmit && options.continuing) {
+      options.onPhase?.("history");
+      await kit.settleHistory(() => [...acceptedPrompts().map(x => x.id), ...turnIds()], deadline, "ChatGPT");
+    }
     /* Remember what each turn said, not merely that it existed.
      *
      * A fast reply is not always a new turn: the page can answer by updating a
@@ -167,7 +208,12 @@
     // re-writing until the app acknowledges by revealing the send control.
     let send = null;
     let target = composer;
-    for (let attempt = 0; attempt < 6 && !send && deadline.remainingMs() > 0; ++attempt) {
+    if (nativeSubmit) {
+      const ready = await kit.prepareNativeComposer(prompt, deadline, getComposer, sendControl, composerSelectors, options, "ChatGPT");
+      target = ready.composer;
+      send = ready.send;
+    }
+    for (let attempt = 0; !nativeSubmit && attempt < 6 && !send && deadline.remainingMs() > 0; ++attempt) {
       target = firstVisible(SELECTORS.composer) || composer;
       try {
         if (typeof options?.fillComposer === "function") await options.fillComposer(target, prompt, SELECTORS.composer);
@@ -203,6 +249,19 @@
      * loaded before our click is history, not a candidate response.
      */
     const baseline = new Map(turnIds().map(id => [id, assistantText(id) ?? ""]));
+    const previousPromptIds = new Set(acceptedPrompts().map(x => x.id));
+    // Native turns must not fall back to arbitrary assistant nodes when this
+    // page has not yet rendered the new accepted user prompt.
+    const requirePromptAnchor = nativeSubmit;
+    let dilPromptId = null;
+    const findDILAnchor = () => {
+      const match = acceptedPromptAnchor(previousPromptIds, prompt, options.verifiedPromptId?.());
+      if (match) {
+        if (dilPromptId && dilPromptId !== match.id) throw new Error("ChatGPT accepted prompt identity changed");
+        dilPromptId = match.id;
+      }
+      return match;
+    };
 
     /* Clicking send is not the same as the page accepting the prompt.
      *
@@ -227,11 +286,16 @@
     const conversationBeforeSubmit = currentConversationId();
     let networkActivityBeforeSubmit = options?.networkActivityAt?.() ?? null;
     const submissionEvidence = () => {
-      const userTurnId = newestSubmittedUserTurnId(baseline);
+      if (nativeSubmit && findDILAnchor()) return {kind: "accepted-prompt"};
+
+      const userTurnId = newestSubmittedUserTurnId(baseline, nativeSubmit ? prompt : null);
       if (userTurnId) return {kind: "user-turn", userTurnId};
+      // For native actions, only a matching accepted prompt identifies this
+      // submission. Network activity or cleared input cannot identify it.
+      if (nativeSubmit) return null;
       // A generic busy marker can be present during hydration even while
       // the prompt is still sitting unsent in the composer.
-      const currentComposer = firstVisible(SELECTORS.composer);
+      const currentComposer = getComposer();
       const currentText = currentComposer ? (currentComposer.value ?? currentComposer.textContent ?? "") : "";
       if (!options?.submitControl && isGenerating() && !currentText.includes(prompt.slice(0, 32))) {
         return {kind: "generating"};
@@ -240,18 +304,19 @@
         const text = assistantText(id);
         return Boolean(text) && (!baseline.has(id) || baseline.get(id) !== text);
       });
-      if (assistantChanged) return {kind: "assistant-turn"};
+      const cleared = Boolean(currentComposer) && !String(currentText).trim();
+      if (assistantChanged && !requirePromptAnchor && (!nativeSubmit || cleared)) return {kind: "assistant-turn"};
       const conversationNow = currentConversationId();
-      if (conversationNow != null && conversationNow !== conversationBeforeSubmit) {
+      if (!nativeSubmit && conversationNow != null && conversationNow !== conversationBeforeSubmit) {
         return {kind: "conversation-route"};
       }
-      const current = firstVisible(SELECTORS.composer);
+      const current = getComposer();
       const composerText = current ? (current.value ?? current.textContent ?? "") : "";
       const networkNow = options?.networkActivityAt?.() ?? null;
       const networkAdvanced =
         networkNow != null
         && (networkActivityBeforeSubmit == null || networkNow > networkActivityBeforeSubmit);
-      if (networkAdvanced && !composerText.includes(prompt.slice(0, 32))) {
+      if (networkAdvanced && (nativeSubmit ? cleared : !composerText.includes(prompt.slice(0, 32)))) {
         return {kind: "network-and-cleared"};
       }
       return null;
@@ -279,7 +344,6 @@
     let submitAttempts = 0;
     // Direct CDP can issue a real browser click. An uncertain native click
     // must not be retried: the page may already have accepted the request.
-    const nativeSubmit = typeof options?.submitControl === "function";
     const maxSubmitAttempts = nativeSubmit ? 1 : 3;
     for (let attempt = 0; attempt < maxSubmitAttempts && acceptedEvidence == null && deadline.remainingMs() > 0; ++attempt) {
       if (userTouchedComposer) {
@@ -325,11 +389,15 @@
       }
 
       submitAttempts = attempt + 1;
-      if (nativeSubmit) await options.submitControl(send, SELECTORS.send, target, SELECTORS.composer);
+      if (nativeSubmit) {
+        options.onPhase?.("submit");
+        await options.submitControl(send, SELECTORS.send, target, composerSelectors);
+        options.onPhase?.("confirm-submit");
+      }
       else send.click();
       try {
         acceptedEvidence = await waitWithinDeadline(
-          submissionEvidence, nativeSubmit ? 12000 : 3500, "submission produced no positive evidence"
+          submissionEvidence, nativeSubmit ? 30000 : 3500, "submission produced no positive evidence"
         );
       } catch (_) {
         /* One fallback before the next full reacquire/rewrite cycle. React's
@@ -358,6 +426,7 @@
       throw new Error(reason + describeControls(target));
     }
     options?.onSubmitted?.({attempts: submitAttempts, evidence: acceptedEvidence.kind});
+    options.onPhase?.("response");
 
     /* Anchor this job to the user turn the page just created.
      *
@@ -370,10 +439,10 @@
      */
     let submittedUserTurnId =
       acceptedEvidence?.kind === "user-turn" ? acceptedEvidence.userTurnId : null;
-    if (submittedUserTurnId == null) {
+    if (submittedUserTurnId == null && !dilPromptId) {
       try {
         submittedUserTurnId = await waitWithinDeadline(
-          () => newestSubmittedUserTurnId(baseline), 2000, "submitted user turn not visible yet"
+          () => (nativeSubmit && findDILAnchor()) ? "dil-prompt" : newestSubmittedUserTurnId(baseline, nativeSubmit ? prompt : null), 2000, "submitted user turn not visible yet"
         );
       } catch (_) { /* baseline fallback remains available */ }
     }
@@ -417,6 +486,7 @@
         stoppedGeneration: stopped,
       };
     };
+    if (submittedUserTurnId === "dil-prompt") submittedUserTurnId = null;
     let lastReported = null;
     const gate = createCompletionGate({stabilityMs: options?.completionStabilityMs ?? 1200});
     const activity = createActivityWaiter();
@@ -450,10 +520,15 @@
       const fresh = [];
       const changed = [];
       const turns = turnElements();
+      if (nativeSubmit && submittedUserTurnId == null) submittedUserTurnId = newestSubmittedUserTurnId(baseline, prompt);
       const anchorIndex = submittedUserTurnId == null
         ? -1
         : turns.findIndex(turn => turnId(turn) === submittedUserTurnId);
-      const candidateTurns = anchorIndex >= 0 ? turns.slice(anchorIndex + 1) : turns;
+      const dilAnchor = nativeSubmit ? findDILAnchor() : null;
+      const candidateTurns = dilAnchor
+        ? turns.filter(turn => dilAnchor.container.contains(turn) && turnRole(turn) === "assistant")
+        : anchorIndex >= 0 ? turns.slice(anchorIndex + 1)
+        : requirePromptAnchor ? [] : turns;
       for (const turn of candidateTurns) {
         const id = turnId(turn);
         if (!id) continue;
@@ -461,12 +536,12 @@
         if (!text) continue;
         // Once the submitted user turn is visible, DOM order is authoritative:
         // only assistant turns after that anchor can belong to this job.
-        if (anchorIndex >= 0) { fresh.push({id, text}); continue; }
+        if (dilAnchor || anchorIndex >= 0) { fresh.push({id, text}); continue; }
         if (!baseline.has(id)) { fresh.push({id, text}); continue; }
         if (baseline.get(id) !== text) changed.push({id, text});
       }
       const candidates = fresh.length ? fresh : changed;
-      if (boundId != null && assistantText(boundId) === null) {
+      if (boundId != null && (assistantText(boundId) === null || (dilAnchor && !candidateTurns.some(t => turnId(t) === boundId)))) {
         /* The turn we bound to is gone.
          *
          * ChatGPT shows a "Thinking" placeholder turn and then replaces it with
@@ -496,7 +571,7 @@
         && finishedAt.sawDone === true
         && Number.isFinite(finishedAt.at)
         && Date.now() - finishedAt.at >= (options?.streamFinishGraceMs ?? 1200);
-      if (boundId == null && streamSaysDone) {
+      if (boundId == null && streamSaysDone && !requirePromptAnchor) {
         // The page may never paint a new assistant node in a background tab.
         // The matching conversation stream is turn-scoped by content.js and
         // the runtime decoder will use its captured body as the response.
@@ -553,7 +628,7 @@
         const hasResponse = Boolean(text && text.trim());
         // The matching reply stream can finish while the hidden page is frozen.
         const pageSettled = gate.observe({text, active, hasResponse});
-        const settled = pageSettled ?? (streamSaysDone ? {text: text ?? ""} : null);
+        const settled = pageSettled ?? (!requirePromptAnchor && streamSaysDone ? {text: text ?? ""} : null);
         if (settled) {
           maxEvaluateMs = Math.max(maxEvaluateMs, Date.now() - evaluateStartedAt);
           const diagnostics = {
@@ -561,6 +636,7 @@
             ticksReceived: tickCount, loopIterations: wakeCount,
             maxEvaluateMs, waiter: activity.stats(), completionCandidateAgeMs: gate.candidateAgeMs,
             pageState: visibility.state,
+            anchoredResponse: Boolean(dilAnchor || anchorIndex >= 0),
             // Which of the two said the turn was over, so a page that is never
             // painted shows up as the norm it is rather than as a mystery.
             settledBy: pageSettled ? "page" : "stream",

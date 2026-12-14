@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -35,7 +36,7 @@ _ID = re.compile(r"[a-zA-Z0-9-]{8,64}\Z")
 # implements only the dispatcher contract and has no access to host privileges.
 # Python drives the tick (not a throttled page timer) and owns cancellation.
 _SHIM = """
-const state = {result: null, progress: null, handler: null, tick: null, jobId: null, click: null, submitted: false};
+const state = {result: null, progress: null, handler: null, tick: null, jobId: null, click: null, submitted: false, phase: "composer-discovery", verifiedPromptId: null, waiters: []};
 // Resolve through the adapter's own selector priority, never a second
 // independent selector set or a stale element handle.
 function uniqueLocator(element, selectors) {
@@ -52,6 +53,9 @@ function queueAction(action) {
   });
 }
 globalThis.FancyGPTDirectTransport = {
+wait(ms) { return new Promise(resolve => state.waiters.push({at: Date.now() + ms, resolve})); },
+onPhase(phase) { state.phase = phase; },
+verifiedPromptId() { return state.verifiedPromptId; },
 submitControl(element, selectors, composer, composerSelectors) {
   return queueAction({kind:"click", selector:uniqueLocator(element, selectors),
     composerSelector:uniqueLocator(composer, composerSelectors)});
@@ -74,14 +78,19 @@ runtime: {
   }; },
 }};
 globalThis.FancyGPTDirect = {
+  observePrompt(id) { state.verifiedPromptId = id; },
   run(message) {
     if (state.jobId !== null) throw new Error("direct page already owns a job");
     state.jobId = message.jobId;
     state.handler(message, {}, value => { state.result = value; });
   },
   poll() {
+    const now = Date.now();
+    const ready = state.waiters.filter(w => w.at <= now);
+    state.waiters = state.waiters.filter(w => w.at > now);
+    for (const waiter of ready) waiter.resolve();
     if (state.tick) state.tick();
-    return {result: state.result, progress: state.progress, clickPending: !!state.click, actionKind: state.click?.kind ?? null, selector:state.click?.selector ?? null, composerSelector:state.click?.composerSelector ?? null, submitted: state.submitted};
+    return {result: state.result, progress: state.progress, clickPending: !!state.click, actionKind: state.click?.kind ?? null, selector:state.click?.selector ?? null, composerSelector:state.click?.composerSelector ?? null, submitted: state.submitted, phase: state.phase};
   },
   clickDone(error) {
     if (!state.click) return;
@@ -97,6 +106,36 @@ globalThis.FancyGPTDirect = {
   },
 };
 """
+
+
+def _observed_chatgpt_prompt_id(request: Any, prompt: str) -> str | None:
+    """Read only an exact outgoing user message from a browser-generated POST.
+
+    No API requests are made here. Never retain or log request bodies, cookies
+    or headers. The matching ID survives UI truncation of a long user bubble.
+    """
+    url = urlsplit(request.url)
+    if (request.method != "POST" or url.scheme != "https"
+            or url.hostname != "chatgpt.com"
+            or url.path not in {"/backend-api/conversation", "/backend-api/f/conversation"}):
+        return None
+    try:
+        data = json.loads(request.post_data or "{}")
+        msg = data["messages"][-1]
+        ident = msg["id"]
+        # ChatGPT's editor serialization removes the final newline of a
+        # WorkTeam prompt (verified on the actual browser-generated POST).
+        # Do not normalize internal whitespace or accept a partial prefix.
+        parts = msg["content"]["parts"]
+        exact = parts == [prompt] or (
+            prompt.endswith("\n") and parts == [prompt[:-1]]
+        )
+        if (msg["author"]["role"] == "user" and exact
+                and isinstance(ident, str) and _ID.fullmatch(ident)):
+            return ident
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        pass
+    return None
 
 
 def task_url(site: str, mode: str, conversation_id: str | None = None) -> str:
@@ -143,6 +182,23 @@ class _Lease:
     reason: str = "cancelled"
     progress: str | None = None
     accepted: bool = False
+    phase: str = "composer-discovery"
+    fill_attempts: int = 0
+    click_attempted: bool = False
+    click_completed: bool = False
+    last_action_error: str | None = None
+    observed_prompt_ids: set[str] = field(default_factory=set)
+
+    def submission_diagnostics(self) -> dict:
+        return {
+            "phase": self.phase,
+            "fillAttempts": self.fill_attempts,
+            "clickAttempted": self.click_attempted,
+            "clickCompleted": self.click_completed,
+            "submissionAccepted": self.accepted,
+            "lastActionError": self.last_action_error,
+            "verifiedPromptRequests": len(self.observed_prompt_ids),
+        }
 
 
 class DirectBrowserDriver:
@@ -154,6 +210,9 @@ class DirectBrowserDriver:
     """
 
     name = "direct-cdp-web"
+    # The injected adapter on the actual turn tab owns composer readiness.
+    # Explicit site_health remains available for standalone diagnostics.
+    validates_site_on_turn = True
 
     def __init__(self, runtime: PageRuntime, *, endpoint: str, max_concurrent_turns: int = 5) -> None:
         self.runtime = runtime
@@ -258,6 +317,18 @@ class DirectBrowserDriver:
         prompt = lease.prompt
         lease.prompt = None
         self._assert_site(lease.page, turn.site or "chatgpt")
+        # The tab belongs to this one turn. Ignore requests before the actual
+        # submit action and pass only the exact matching message ID to the DOM
+        # adapter. No network interception, replay or request mutation.
+        def observe_request(request: Any) -> None:
+            if lease.click_attempted and not lease.cancelled.is_set():
+                ident = _observed_chatgpt_prompt_id(request, prompt)
+                if ident:
+                    lease.observed_prompt_ids.add(ident)
+
+        if (turn.site or "chatgpt") == "chatgpt":
+            lease.page.on("request", observe_request)
+        published_prompt_id = None
         lease.page.evaluate("message => globalThis.FancyGPTDirect.run(message)", {
             "type": "fancy_execute_turn", "jobId": turn.turn_id, "site": turn.site,
             "prompt": prompt, "timeoutMs": max(1, int(remaining * 1000)),
@@ -274,23 +345,46 @@ class DirectBrowserDriver:
                 lease.page.evaluate("() => globalThis.FancyGPTDirect.cancel()")
                 cancel_sent = True
                 deadline = min(deadline, time.monotonic() + 5)
+            if len(lease.observed_prompt_ids) > 1:
+                raise RuntimeError("ambiguous browser-generated ChatGPT prompt identities")
+            if lease.observed_prompt_ids:
+                ident = next(iter(lease.observed_prompt_ids))
+                if ident != published_prompt_id:
+                    lease.page.evaluate("id => globalThis.FancyGPTDirect.observePrompt(id)", ident)
+                    published_prompt_id = ident
             snapshot = lease.page.evaluate("() => globalThis.FancyGPTDirect.poll()")
             lease.progress = snapshot.get("progress")
-            lease.accepted = bool(snapshot.get("submitted"))
+            lease.accepted = lease.accepted or bool(snapshot.get("submitted"))
+            lease.phase = snapshot.get("phase") or lease.phase
             if snapshot.get("clickPending") and not cancel_sent:
                 # Locator actions re-resolve on rerender and wait for the
                 # actual enabled/actionable control. Verify the composer again
                 # immediately before the single side-effecting click.
                 error = None
+                action = snapshot.get("actionKind")
                 try:
-                    action_timeout = max(1, min(8000, (deadline-time.monotonic())*1000))
+                    if lease.cancelled.is_set():
+                        raise RuntimeError("cancelled before native action")
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("native action deadline expired")
+                    cap_ms = 45000 if action == "fill" else 10000
+                    action_timeout = max(1, min(cap_ms, (deadline-time.monotonic())*1000))
                     target = lease.page.locator(snapshot["selector"])
-                    if snapshot.get("actionKind") == "fill":
+                    if action == "fill":
+                        if lease.click_attempted:
+                            raise RuntimeError("refusing to refill after submit was attempted")
+                        lease.phase = "input"
+                        lease.fill_attempts += 1
                         target.fill(prompt, timeout=action_timeout)
-                    elif snapshot.get("actionKind") == "click":
+                    elif action == "click":
+                        if lease.click_attempted:
+                            raise RuntimeError("refusing a second native submit")
+                        lease.phase = "submit"
                         composer = lease.page.locator(snapshot["composerSelector"])
                         target.click(trial=True, timeout=action_timeout)
                         self._assert_site(lease.page, turn.site or "chatgpt")
+                        if turn.conversation_id and urlsplit(lease.page.url).path.rstrip("/") != urlsplit(task_url(turn.site or "chatgpt", turn.conversation_mode, turn.conversation_id)).path.rstrip("/"):
+                            raise RuntimeError("conversation changed before native submit")
                         if lease.cancelled.is_set():
                             raise RuntimeError("native submit cancelled before click")
                         if not composer.evaluate(
@@ -300,11 +394,16 @@ class DirectBrowserDriver:
                             raise RuntimeError("composer changed before native submit; refusing click")
                         if time.monotonic() >= deadline:
                             raise TimeoutError("native submit deadline expired")
+                        # Fence before the side-effecting action, including when
+                        # the browser reports a timeout after issuing the click.
+                        lease.click_attempted = True
                         target.click(timeout=max(1, min(8000, (deadline-time.monotonic())*1000)))
+                        lease.click_completed = True
                     else:
                         raise RuntimeError("unknown direct input action")
                 except Exception as exc:
-                    error = f"native {snapshot.get('actionKind')} failed: {str(exc).splitlines()[0][:180]}"
+                    error = f"native {action} failed: {str(exc).splitlines()[0][:180]}"
+                    lease.last_action_error = error
                 lease.page.evaluate("error => globalThis.FancyGPTDirect.clickDone(error)", error)
             result = snapshot.get("result")
             if result is not None:
@@ -315,9 +414,10 @@ class DirectBrowserDriver:
                         conversation_id=result.get("conversationId"),
                     )
                 if not result.get("ok"):
-                    raise RuntimeError(str(result.get("error") or "direct browser adapter failed"))
+                    raise RuntimeError(str(result.get("error") or "direct browser adapter failed") + f"; submission={lease.submission_diagnostics()}")
                 text = str(result.get("text") or "")
-                diagnostics = result.get("diagnostics") or {}
+                diagnostics = dict(result.get("diagnostics") or {})
+                diagnostics["nativeSubmission"] = lease.submission_diagnostics()
                 if not text or diagnostics.get("settledBy") == "stream":
                     decoded = decode_stream(turn.site or "chatgpt",
                         captures=diagnostics.get("streams"), bodies=diagnostics.get("streamBodies"))
@@ -339,7 +439,7 @@ class DirectBrowserDriver:
             pass
         raise TimeoutError(
             f"direct browser turn deadline expired (submission accepted={lease.accepted}, "
-            f"progress chars={len(lease.progress or '')})"
+            f"progress chars={len(lease.progress or '')}); submission={lease.submission_diagnostics()}"
         )
 
     def poll_progress(self, turn_id: str) -> str | None:

@@ -65,6 +65,8 @@ class StubElement {
 
   get ownerDocument() { let node = this; while (node.parent) node = node.parent; return node._document ?? null; }
 
+  contains(node) { return node === this || this._descendants().includes(node); }
+
   matches(selector) { return matchesSelector(this, selector); }
 
   closest(selector) {
