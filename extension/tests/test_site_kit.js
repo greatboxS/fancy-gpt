@@ -30,6 +30,43 @@ async function main() {
     assert(kit.firstVisible(['button[data-testid="send-button"]']) === a, "single match should bind");
   });
 
+  await test("firstEnabled rejects disabled or aria-disabled controls and ambiguity", () => {
+    loadAdapters([]);
+    const k = globalThis.FancyGPTSiteKit;
+    const button = new StubElement("button", {"aria-label": "Send", "aria-disabled": "true"});
+    document.body.append(button);
+    assertEqual(k.firstEnabled(['button[aria-label="Send"]']), null, "aria-disabled is not ready");
+    button.setAttribute("aria-disabled", "false");
+    button.disabled = true;
+    assertEqual(k.firstEnabled(['button[aria-label="Send"]']), null, "disabled is not ready");
+    button.disabled = false;
+    assert(k.firstEnabled(['button[aria-label="Send"]']) === button, "enabled Send resolves");
+    document.body.append(new StubElement("button", {"aria-label": "Send"}));
+    assertEqual(k.firstEnabled(['button[aria-label="Send"]']), null, "ambiguous controls are rejected");
+  });
+
+  await test("composerHasPrompt checks complete text including interior whitespace", () => {
+    const element = new StubElement("textarea", {value: "head\n  code\nend"});
+    const k = globalThis.FancyGPTSiteKit;
+    assert(k.composerHasPrompt(element, "head\n  code\nend"), "full multiline prompt");
+    assert(!k.composerHasPrompt(element, "head\n code\nend"), "changed indentation rejected");
+    assert(!k.composerHasPrompt(element, "head\n  code\nother"), "same prefix but different suffix rejected");
+  });
+
+  await test("composerHasPrompt reconstructs rich editor paragraphs exactly", () => {
+    const editor = new StubElement("div", {contentEditable: "true"});
+    for (const line of ["head", "", "  code", "end"]) {
+      const p = new StubElement("p", {text: line});
+      if (!line) p.append(new StubElement("br"));
+      editor.append(p);
+    }
+    const k = globalThis.FancyGPTSiteKit;
+    assert(k.composerHasPrompt(editor, "head\n\n  code\nend"), "paragraph layout retains logical lines");
+    assert(!k.composerHasPrompt(editor, "head\n  code\nend"), "missing blank line rejected");
+    assert(!k.composerHasPrompt(editor, "head\n\n code\nend"), "changed indentation rejected");
+    assert(!k.composerHasPrompt(editor, "head  codeend"), "paragraph boundaries cannot disappear");
+  });
+
   await test("firstVisible skips hidden elements", () => {
     loadAdapters([]);
     const hidden = new StubElement("button", {"data-testid": "send-button"});

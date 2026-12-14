@@ -22,6 +22,40 @@
     return null;
   }
 
+  function firstEnabled(selectors, root = document) {
+    for (const selector of selectors) {
+      const values = [...root.querySelectorAll(selector)].filter(visible);
+      if (values.length === 1 && !values[0].disabled &&
+          values[0].getAttribute?.("aria-disabled") !== "true") return values[0];
+    }
+    return null;
+  }
+
+  function composerHasPrompt(element, prompt) {
+    if (!element) return false;
+    const normalize = value => String(value ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").trimEnd();
+    const expected = normalize(prompt);
+    if (!expected) return false;
+    // Textareas expose value. ChatGPT and Gemini also render one paragraph
+    // per logical line (including an empty P/BR for blank lines). innerText
+    // adds CSS paragraph spacing and textContent drops the line separators.
+    // Reconstruct only this observed, unambiguous editor structure.
+    if (typeof element.value === "string") return normalize(element.value) === expected;
+    const nodes = [...(element.childNodes ?? [])];
+    if (nodes.length && nodes.every(node =>
+      /^(P|DIV)$/i.test(node.tagName ?? "") &&
+      [...(node.childNodes ?? [])].every(child =>
+        child.nodeType === 3 || (child.tagName === "BR" && !node.textContent)
+      )
+    )) {
+      return normalize(nodes.map(node => node.textContent ?? "").join("\n")) === expected;
+    }
+    // Other editor layouts may expose their actual line breaks via innerText.
+    // Never accept concatenated textContent for a multiline prompt.
+    return normalize(element.innerText) === expected ||
+      (!expected.includes("\n") && normalize(element.textContent) === expected);
+  }
+
   async function waitFor(getter, timeoutMs, message) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
@@ -574,6 +608,8 @@
     build: BUILD,
     visible,
     firstVisible,
+    firstEnabled,
+    composerHasPrompt,
     waitFor,
     createDeadline,
     findButtonByText,

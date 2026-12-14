@@ -141,3 +141,59 @@ def test_redirect_prevents_prompt_submission():
         d.submit(turn, "hello")
     assert not rt.pages[0].dispatches
     d.stop()
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_native_actions_validate_current_composer_and_click_once(changed):
+    rt = Runtime()
+    d = DirectBrowserDriver(rt, endpoint="local")
+    d.start()
+    turn = d.begin_turn(request_id="native", stage="focused", site="glm")
+    page = rt.pages[0]
+    actions = []
+    snapshots = iter([
+        {"clickPending": True, "actionKind": "fill", "selector": "textarea:visible"},
+        {"clickPending": True, "actionKind": "click", "selector": "button:visible",
+         "composerSelector": "textarea:visible"},
+        {"result": {"ok": not changed, "text": "done", "error": "composer changed"}},
+    ])
+    original_evaluate = page.evaluate
+    def evaluate(expr, arg=None):
+        if ".poll(" in expr:
+            return next(snapshots)
+        if ".clickDone(" in expr:
+            actions.append(("done", arg))
+            return None
+        return original_evaluate(expr, arg)
+
+    class Locator:
+        def __init__(self, selector):
+            self.selector = selector
+
+        def fill(self, text, **kwargs):
+            actions.append(("fill", self.selector, text))
+
+        def click(self, **kwargs):
+            actions.append(("trial" if kwargs.get("trial") else "click", self.selector))
+
+        def evaluate(self, expr, prompt, **kwargs):
+            actions.append(("validate", self.selector, prompt))
+            return not changed
+
+    page.evaluate = evaluate
+    page.locator = Locator
+    d.submit(turn, "hello")
+    try:
+        if changed:
+            with pytest.raises(RuntimeError, match="composer changed"):
+                d.wait_for_response(turn, timeout_s=5)
+        else:
+            assert d.wait_for_response(turn, timeout_s=5).text == "done"
+        assert actions[0] == ("fill", "textarea:visible", "hello")
+        assert ("trial", "button:visible") in actions
+        assert ("validate", "textarea:visible", "hello") in actions
+        clicks = [a for a in actions if a[0] == "click"]
+        assert clicks == ([] if changed else [("click", "button:visible")])
+        if changed:
+            assert any(a[0] == "done" and a[1] and "composer changed" in a[1] for a in actions)
+    finally:
+        d.stop()

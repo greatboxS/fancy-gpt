@@ -2,7 +2,7 @@
  * in site_<id>.js so one site's UI update stays isolated. */
 (() => {
   const kit = globalThis.FancyGPTSiteKit;
-  const {visible, firstVisible, waitFor, setComposer, stopGeneration, observeText,
+  const {visible, firstVisible, firstEnabled, composerHasPrompt, waitFor, setComposer, stopGeneration, observeText,
          createCompletionGate, createActivityWaiter} = kit;
 
   const visibleNodes = selectors => {
@@ -128,9 +128,43 @@
       const baselineNodes = new Map(responseNodes().map(node => [node, textOf(node)]));
       const baseline = baselineNodes.size;
       const expectedRequestId = String(prompt).match(/"request_id"\s*:\s*"([A-Za-z0-9_-]+)"/)?.[1] ?? null;
-      setComposer(composer, prompt);
-      await submitComposer(composer, config.send, deadline);
-      options?.onSubmitted?.();
+      if (options.fillComposer && options.submitControl) {
+        // Direct browser input never falls back to synthetic Enter or
+        // requestSubmit. Both are ambiguous on modern reactive editors.
+        let send = null;
+        for (let attempt = 0; attempt < 3 && !send && deadline.remainingMs() > 0; ++attempt) {
+          composer = await waitWithinDeadline(() => firstVisible(config.composer), 3000, id + " composer unavailable");
+          await options.fillComposer(composer, prompt, config.composer);
+          try {
+            send = await waitWithinDeadline(() => {
+              const current = firstVisible(config.composer);
+              if (!composerHasPrompt(current, prompt)) return null;
+              composer = current;
+              return firstEnabled(config.send, current.closest?.("form") ?? document) ?? firstEnabled(config.send);
+            }, 3500, id + " send not enabled or composer did not retain prompt");
+          } catch (error) {
+            if (attempt === 2 || deadline.remainingMs() <= 0) throw error;
+          }
+        }
+        if (!send) throw new Error(id + " native send unavailable");
+        const stopBefore = Boolean(firstVisible(config.stop));
+        // Snapshot after hydration/fill, before the only click.
+        baselineNodes.clear();
+        for (const node of responseNodes()) baselineNodes.set(node, textOf(node));
+        await options.submitControl(send, config.send, composer, config.composer);
+        const evidence = await waitWithinDeadline(() => {
+          const current = firstVisible(config.composer);
+          const cleared = Boolean(current) && !String(current.value ?? current.textContent ?? "").trim();
+          if (!stopBefore && firstVisible(config.stop) && cleared) return "stop-and-cleared";
+          if (cleared && responseNodes().some(node => !baselineNodes.has(node) || textOf(node) !== baselineNodes.get(node))) return "response-and-cleared";
+          return null;
+        }, 12000, id + " submission produced no positive evidence");
+        options?.onSubmitted?.({evidence});
+      } else {
+        setComposer(composer, prompt);
+        await submitComposer(composer, config.send, deadline);
+        options?.onSubmitted?.();
+      }
 
       const gate = createCompletionGate({stabilityMs: options?.completionStabilityMs ?? 1500});
       const activity = createActivityWaiter();

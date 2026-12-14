@@ -103,6 +103,59 @@ async function main() {
     assert(Date.now() - startedAt < 700, "pre-submit waits share the turn deadline");
   });
 
+  for (const [site, host, scripts] of [
+    ["gemini", "gemini.google.com", ["site_gemini.js"]],
+    ["glm", "chat.z.ai", ["site_extra.js", "site_glm.js"]],
+  ]) {
+    await test(site + " waits for enabled Send then submits through native action once", async () => {
+      loadAdapters(scripts, host);
+      const composer = site === "glm" ? new StubElement("textarea", {value: ""}) :
+        new StubElement("div", {contentEditable: "true", role: "textbox"});
+      const send = new StubElement("button", {class: "send-button", "aria-label": "Send Message", "aria-disabled": "true"});
+      document.body.append(composer); document.body.append(send);
+      let clicks = 0, accepted = 0;
+      const result = await globalThis.FancyGPTSites[site].executeTurn("NATIVE-PROMPT", 3000, null, {
+        fillComposer: async (el, text) => {
+          if (site === "glm") el.value = text; else el.setText(text);
+          setTimeout(() => send.setAttribute("aria-disabled", "false"), 50);
+        },
+        submitControl: async (el, selectors, target, inputSelectors) => {
+          assertEqual(el.getAttribute("aria-disabled"), "false", "native click waits for enabled");
+          assert(target === composer && selectors.length && inputSelectors.length, "site owns locator selection");
+          clicks++;
+          if (site === "glm") composer.value = ""; else composer.setText("");
+          setTimeout(() => document.body.append(site === "glm" ?
+            new StubElement("div", {class: "markdown", text: "Native reply"}) :
+            new StubElement("model-response", {text: "Native reply"})), 50);
+        },
+        onSubmitted: () => { accepted++; },
+      });
+      assertEqual(result.text, "Native reply", "read the new reply");
+      assertEqual(clicks, 1, "one native click");
+      assertEqual(send.clicks, 0, "no synthetic fallback");
+      assertEqual(accepted, 1, "one confirmed submit");
+    });
+
+    await test(site + " does not accept cleared editor alone or retry uncertain native click", async () => {
+      loadAdapters(scripts, host);
+      const composer = site === "glm" ? new StubElement("textarea", {value: ""}) :
+        new StubElement("div", {contentEditable: "true", role: "textbox"});
+      const send = new StubElement("button", {class: "send-button", "aria-label": "Send Message"});
+      document.body.append(composer); document.body.append(send);
+      let clicks = 0, accepted = 0, error = null;
+      try {
+        await globalThis.FancyGPTSites[site].executeTurn("NATIVE-PROMPT", 700, null, {
+          fillComposer: async (el, text) => { if (site === "glm") el.value = text; else el.setText(text); },
+          submitControl: async () => { clicks++; if (site === "glm") composer.value = ""; else composer.setText(""); },
+          onSubmitted: () => { accepted++; },
+        });
+      } catch (caught) { error = caught; }
+      assert(error && /positive evidence/.test(error.message), "cleared editor is not submit evidence");
+      assertEqual(clicks, 1, "never retry uncertain click");
+      assertEqual(accepted, 0, "must not report submitted");
+    });
+  }
+
   // -- MCP-only adapters: site_extra.js, site_grok.js, site_kimi.js,
   // site_glm.js --------------------------------------------------------------
   for (const [site, host] of [["grok", "grok.com"], ["kimi", "www.kimi.com"], ["glm", "chat.z.ai"]]) {

@@ -3,7 +3,7 @@
   // Everything that is not a ChatGPT DOM assumption comes from the shared kit,
   // so a second adapter starts from what already works rather than repeating it.
   const kit = globalThis.FancyGPTSiteKit;
-  const {firstVisible, waitFor, findButtonByText, setComposer, looksLikeCompleteJson, stopGeneration,
+  const {firstVisible, firstEnabled, composerHasPrompt, waitFor, findButtonByText, setComposer, looksLikeCompleteJson, stopGeneration,
          observeText, createCompletionGate, createActivityWaiter, watchVisibility} = kit;
 
   const SELECTORS = {
@@ -46,7 +46,7 @@
   }
 
   function sendControl(composer) {
-    return firstVisible(SELECTORS.send, composerRoot(composer)) ?? firstVisible(SELECTORS.send);
+    return firstEnabled(SELECTORS.send, composerRoot(composer)) ?? firstEnabled(SELECTORS.send);
   }
 
   function describeControls(composer) {
@@ -170,10 +170,15 @@
     for (let attempt = 0; attempt < 6 && !send && deadline.remainingMs() > 0; ++attempt) {
       target = firstVisible(SELECTORS.composer) || composer;
       try {
-        if (typeof options?.fillComposer === "function") await options.fillComposer(target, prompt);
+        if (typeof options?.fillComposer === "function") await options.fillComposer(target, prompt, SELECTORS.composer);
         else setComposer(target, prompt);
 
-        send = await waitWithinDeadline(() => sendControl(target), 2500, "send control not ready yet");
+        send = await waitWithinDeadline(() => {
+          const current = firstVisible(SELECTORS.composer);
+          if (options.fillComposer && !composerHasPrompt(current, prompt)) return null;
+          target = current || target;
+          return sendControl(target);
+        }, 2500, "send control not ready yet");
       } catch (_) {
         if (deadline.remainingMs() > 0) {
           await new Promise(resolve => setTimeout(resolve, Math.min(600, deadline.remainingMs())));
@@ -320,7 +325,7 @@
       }
 
       submitAttempts = attempt + 1;
-      if (nativeSubmit) await options.submitControl(send);
+      if (nativeSubmit) await options.submitControl(send, SELECTORS.send, target, SELECTORS.composer);
       else send.click();
       try {
         acceptedEvidence = await waitWithinDeadline(

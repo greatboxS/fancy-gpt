@@ -36,18 +36,28 @@ _ID = re.compile(r"[a-zA-Z0-9-]{8,64}\Z")
 # Python drives the tick (not a throttled page timer) and owns cancellation.
 _SHIM = """
 const state = {result: null, progress: null, handler: null, tick: null, jobId: null, click: null, submitted: false};
+// Resolve through the adapter's own selector priority, never a second
+// independent selector set or a stale element handle.
+function uniqueLocator(element, selectors) {
+  for (const selector of selectors ?? []) {
+    const nodes = [...document.querySelectorAll(selector)].filter(globalThis.FancyGPTSiteKit.visible);
+    if (nodes.length === 1 && nodes[0] === element) return selector + ":visible";
+  }
+  throw new Error("native action target has no unambiguous live locator");
+}
+function queueAction(action) {
+  return new Promise((resolve, reject) => {
+    if (state.click) { reject(new Error("native action already pending")); return; }
+    state.click = {...action, resolve, reject};
+  });
+}
 globalThis.FancyGPTDirectTransport = {
-submitControl(element) {
-  return new Promise((resolve, reject) => {
-    if (state.click) { reject(new Error("native submit already pending")); return; }
-    state.click = {kind: "click", element, resolve, reject};
-  });
+submitControl(element, selectors, composer, composerSelectors) {
+  return queueAction({kind:"click", selector:uniqueLocator(element, selectors),
+    composerSelector:uniqueLocator(composer, composerSelectors)});
 },
-fillComposer(element, _prompt) {
-  return new Promise((resolve, reject) => {
-    if (state.click) { reject(new Error("native input already pending")); return; }
-    state.click = {kind: "fill", element, resolve, reject};
-  });
+fillComposer(element, _prompt, selectors) {
+  return queueAction({kind:"fill", selector:uniqueLocator(element, selectors)});
 },
 runtime: {
   onMessage: {addListener(fn) { state.handler = fn; }},
@@ -71,9 +81,8 @@ globalThis.FancyGPTDirect = {
   },
   poll() {
     if (state.tick) state.tick();
-    return {result: state.result, progress: state.progress, clickPending: !!state.click, actionKind: state.click?.kind ?? null, submitted: state.submitted};
+    return {result: state.result, progress: state.progress, clickPending: !!state.click, actionKind: state.click?.kind ?? null, selector:state.click?.selector ?? null, composerSelector:state.click?.composerSelector ?? null, submitted: state.submitted};
   },
-  clickTarget() { return state.click?.element ?? null; },
   clickDone(error) {
     if (!state.click) return;
     const pending = state.click;
@@ -269,35 +278,33 @@ class DirectBrowserDriver:
             lease.progress = snapshot.get("progress")
             lease.accepted = bool(snapshot.get("submitted"))
             if snapshot.get("clickPending") and not cancel_sent:
-                # Use the exact element selected by the existing adapter, not
-                # an independent selector. Keep all Playwright calls on this
-                # thread. No force click and no automatic retry on uncertainty.
+                # Locator actions re-resolve on rerender and wait for the
+                # actual enabled/actionable control. Verify the composer again
+                # immediately before the single side-effecting click.
                 error = None
-                handle = lease.page.evaluate_handle("() => globalThis.FancyGPTDirect.clickTarget()")
                 try:
-                    element = handle.as_element()
-                    if element is None:
-                        raise RuntimeError("native submit target disappeared")
                     action_timeout = max(1, min(8000, (deadline-time.monotonic())*1000))
+                    target = lease.page.locator(snapshot["selector"])
                     if snapshot.get("actionKind") == "fill":
-                        element.fill(prompt, timeout=action_timeout)
+                        target.fill(prompt, timeout=action_timeout)
                     elif snapshot.get("actionKind") == "click":
-                        # React can replace Send between discovery and click.
-                        # A strict locator re-resolves during actionability
-                        # checks, without issuing a second click.
-                        if turn.site == "chatgpt":
-                            target = lease.page.locator(
-                                'button[data-testid="send-button"]:visible, button[aria-label="Send"]:visible'
-                            )
-                            target.click(timeout=action_timeout)
-                        else:
-                            element.click(timeout=action_timeout)
+                        composer = lease.page.locator(snapshot["composerSelector"])
+                        target.click(trial=True, timeout=action_timeout)
+                        self._assert_site(lease.page, turn.site or "chatgpt")
+                        if lease.cancelled.is_set():
+                            raise RuntimeError("native submit cancelled before click")
+                        if not composer.evaluate(
+                            "(element,prompt) => globalThis.FancyGPTSiteKit.composerHasPrompt(element,prompt)",
+                            prompt, timeout=max(1, min(3000, (deadline-time.monotonic())*1000)),
+                        ):
+                            raise RuntimeError("composer changed before native submit; refusing click")
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("native submit deadline expired")
+                        target.click(timeout=max(1, min(8000, (deadline-time.monotonic())*1000)))
                     else:
                         raise RuntimeError("unknown direct input action")
                 except Exception as exc:
                     error = f"native {snapshot.get('actionKind')} failed: {str(exc).splitlines()[0][:180]}"
-                finally:
-                    handle.dispose()
                 lease.page.evaluate("error => globalThis.FancyGPTDirect.clickDone(error)", error)
             result = snapshot.get("result")
             if result is not None:

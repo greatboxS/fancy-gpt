@@ -7,7 +7,7 @@
  */
 (() => {
   const kit = globalThis.FancyGPTSiteKit;
-  const {firstVisible, waitFor, setComposer, stopGeneration,
+  const {firstVisible, firstEnabled, composerHasPrompt, waitFor, setComposer, stopGeneration,
          observeText, createCompletionGate, createActivityWaiter} = kit;
 
   const SELECTORS = {
@@ -172,10 +172,16 @@
     let target = composer;
     for (let attempt = 0; attempt < 6 && !send && deadline.remainingMs() > 0; ++attempt) {
       target = firstVisible(SELECTORS.composer) || composer;
-      setComposer(target, prompt);
+      if (options.fillComposer) await options.fillComposer(target, prompt, SELECTORS.composer);
+      else setComposer(target, prompt);
       try {
         send = await waitWithinDeadline(
-          () => firstVisible(SELECTORS.send, target.closest("form") ?? document) ?? firstVisible(SELECTORS.send),
+          () => {
+            const current = firstVisible(SELECTORS.composer);
+            if (options.fillComposer && !composerHasPrompt(current, prompt)) return null;
+            target = current || target;
+            return firstEnabled(SELECTORS.send, target.closest("form") ?? document) ?? firstEnabled(SELECTORS.send);
+          },
           2500,
           "send control not ready yet",
         );
@@ -197,14 +203,23 @@
         }),
       );
     }
-    send.click();
-    await waitWithinDeadline(() => {
+    const beforeNetwork = options.networkActivityAt?.() ?? null;
+    const stopBefore = Boolean(firstVisible(SELECTORS.stop));
+    if (options.submitControl) await options.submitControl(send, SELECTORS.send, target, SELECTORS.composer);
+    else send.click();
+    const accepted = await waitWithinDeadline(() => {
       const current = firstVisible(SELECTORS.composer);
-      const composerText = current ? (current.value ?? current.textContent ?? "") : "";
-      return !composerText.includes(prompt.slice(0, 32)) || isGenerating()
-        || responseNodes().length > baselineCount;
-    }, 5000, "Gemini did not accept the submitted prompt");
-    options?.onSubmitted?.();
+      const cleared = Boolean(current) && !String(current.value ?? current.textContent ?? "").trim();
+      if (responseNodes().length > baselineCount) return "new-response";
+      if (!stopBefore && firstVisible(SELECTORS.stop) && cleared) return "stop-and-cleared";
+      const network = options.networkActivityAt?.() ?? null;
+      if (network != null && (beforeNetwork == null || network > beforeNetwork) && cleared) return "network-and-cleared";
+      // Preserve the legacy extension behavior; direct native actions require
+      // actual response/generation evidence, not merely an empty editor.
+      if (!options.submitControl && (cleared || isGenerating())) return "legacy-page-activity";
+      return null;
+    }, options.submitControl ? 12000 : 5000, "Gemini submission produced no positive evidence");
+    options?.onSubmitted?.({evidence: accepted});
 
     // Give up on inactivity rather than elapsed time: a long reasoning turn
     // can legitimately outrun any fixed deadline, and the page is the thing

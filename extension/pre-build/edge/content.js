@@ -212,8 +212,9 @@ ext.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             siteId === "chatgpt" || siteId === "gemini"
               ? replyNetworkActivityAt
               : networkActivityAt,
-          onSubmitted: () => ext.runtime.sendMessage({
+          onSubmitted: evidence => ext.runtime.sendMessage({
             type: "fancy_turn_submitted", jobId: message.jobId, leaseId: message.leaseId,
+            evidence: evidence?.evidence ?? null,
             generationEpoch: message.generationEpoch,
           }).catch(() => {}),
         },
