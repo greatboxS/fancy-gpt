@@ -55,6 +55,19 @@ function stopControl() {
   return stop;
 }
 
+function chatgptResponseActions() {
+  const actions = new StubElement("div", {"data-markdown-copy":""});
+  actions.append(new StubElement("button", {"aria-pressed":"false"}));
+  actions.append(new StubElement("button", {"aria-haspopup":"menu"}));
+  return actions;
+}
+
+function geminiResponseActions() {
+  const actions = new StubElement("message-actions");
+  actions.append(new StubElement("button", {"aria-label":"Copy"}));
+  return actions;
+}
+
 async function main() {
   await test("chatgpt timeout includes composer submission readiness", async () => {
     loadAdapters(["site_chatgpt.js"]);
@@ -133,7 +146,11 @@ async function main() {
               query.append(new StubElement("div", {class: "query-text", text: "NATIVE-PROMPT"}));
               container.append(query);
               document.body.append(container);
-              setTimeout(() => container.append(new StubElement("model-response", {text: "Native reply"})), 100);
+              setTimeout(() => {
+                const model = new StubElement("model-response", {text:"Native reply"});
+                model.append(geminiResponseActions());
+                container.append(model);
+              }, 100);
             }
           }, 50);
         },
@@ -185,13 +202,19 @@ async function main() {
         root.append(model);
         setTimeout(() => {
           assert(confirmed && confirmed.evidence === "pending-user-query", "pending query was observed");
-          model.setText("BOUND");
+          model.setText("BOUND-PREFIX");
           root.setAttribute("id", "assigned-turn");
+          // Even a long quiet prefix with a valid query ID is not completion.
+          setTimeout(() => {
+            model.setText("BOUND");
+            model.append(geminiResponseActions());
+          }, 450);
         }, 450);
       },
       onSubmitted: evidence => { confirmed = evidence; },
     });
-    assertEqual(result.text,"BOUND","response waits for stable identity");
+    assertEqual(result.text,"BOUND","response waits for identity and terminal actions");
+    assertEqual(result.diagnostics.terminalEvidence,"bound-message-actions","explicit bound end state");
     assertEqual(result.responseIdentity,"gemini-query-assigned-turn","bind official container");
     assertEqual(clicks,1,"no duplicate submit");
   });
@@ -345,13 +368,22 @@ async function main() {
           bubble.append(new StubElement("div", {"data-search-result-target":"", text:"PROMPT-DIL"}));
           accepted.append(bubble);
           turn.append(accepted);
-          turn.append(new StubElement("div", {"data-dil-response":"", "data-dil-message-id":"new-message", text:"DIL reply."}));
+          const promptActions = new StubElement("div", {"data-markdown-copy":""});
+          promptActions.append(new StubElement("button", {"aria-label":"Copy message"}));
+          turn.append(promptActions);
+          const response = new StubElement("div", {"data-dil-response":"", "data-dil-message-id":"new-message", text:"QUIET PREFIX"});
+          turn.append(response);
           document.body.append(turn);
+          setTimeout(() => {
+            response.setText("DIL reply.");
+            turn.append(chatgptResponseActions());
+          }, 450);
         }, 50);
       },
     });
     assertEqual(result.responseIdentity, "dil:new-message", "bind only the new DIL response");
-    assertEqual(result.text, "DIL reply.", "return DIL text without JSON");
+    assertEqual(result.text, "DIL reply.", "return final text, not a quiet prefix");
+    assertEqual(result.diagnostics.terminalEvidence, "bound-assistant-actions","assistant toolbar is the end signal");
     assertEqual(fills, 1, "native fill only once");
     assertEqual(submits, 1, "native click only once");
   });
@@ -374,6 +406,7 @@ async function main() {
         accepted.append(bubble);
         turn.append(accepted);
         turn.append(new StubElement("div", {"data-dil-response":"", "data-dil-message-id":"reply",text:"DONE"}));
+        turn.append(chatgptResponseActions());
         document.body.append(turn);
       },
     });
@@ -390,7 +423,10 @@ async function main() {
       bubble.append(new StubElement("div", {"data-search-result-target":"", text:prompt}));
       accepted.append(bubble);
       root.append(accepted);
-      if (reply) root.append(new StubElement("div", {"data-dil-response":"", "data-dil-message-id":id+"-reply", text:reply}));
+      if (reply) {
+        root.append(new StubElement("div", {"data-dil-response":"", "data-dil-message-id":id+"-reply", text:reply}));
+        root.append(chatgptResponseActions());
+      }
       document.body.append(root);
       return root;
     }
@@ -406,7 +442,10 @@ async function main() {
         setTimeout(() => dilTurn("old", "OLD-PROMPT", "Stored."), 30);
         setTimeout(() => {
           const root = dilTurn("new", "NEW-PROMPT", null);
-          setTimeout(() => root.append(new StubElement("div", {"data-dil-response":"", "data-dil-message-id":"new-reply",text:"CURRENT"})), 150);
+          setTimeout(() => {
+            root.append(new StubElement("div", {"data-dil-response":"", "data-dil-message-id":"new-reply",text:"CURRENT"}));
+            root.append(chatgptResponseActions());
+          }, 150);
         }, 250);
       },
     });

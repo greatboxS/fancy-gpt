@@ -323,6 +323,20 @@ async function main() {
     assertEqual(gate.observe({text, active: false, hasResponse: true}), {text}, "finishes once quiet for long enough");
   });
 
+  await test("native completion gate requires a positive terminal event even after a long quiet prefix", () => {
+    loadAdapters([]);
+    let clock = 0;
+    const gate = globalThis.FancyGPTSiteKit.createCompletionGate({requireTerminal:true, stabilityMs:100, now:() => clock});
+    const prefix = {text:"partial",active:false,hasResponse:true};
+    assertEqual(gate.observe(prefix),null,"no terminal event");
+    clock += 120000;
+    assertEqual(gate.observe(prefix),null,"elapsed time cannot complete a turn");
+    assertEqual(gate.observe({...prefix,active:true,terminalEvidence:"actions"}),null,"still generating");
+    assertEqual(gate.observe({text:"final",active:false,hasResponse:true,terminalEvidence:"actions"}),null,"terminal event starts read consistency window");
+    clock += 101;
+    assertEqual(gate.observe({text:"final",active:false,hasResponse:true,terminalEvidence:"actions"}),{text:"final"},"completed bound response");
+  });
+
   await test("a tool phase between generations cannot finish the turn", () => {
     loadAdapters([]);
     let clock = 0;

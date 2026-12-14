@@ -596,19 +596,22 @@
     const stabilityMs = options.stabilityMs ?? 1200;
     const now = options.now ?? (() => Date.now());
     let candidateText = null;
+    let candidateEvidence = null;
     let candidateSince = 0;
     return {
-      observe({text, active, hasResponse}) {
+      observe({text, active, hasResponse, terminalEvidence = null}) {
         // This gate answers "has this turn stopped changing?", not "does its
         // content parse?". JSON/schema validation belongs after capture.
-        if (active || !text || !hasResponse) {
+        if (active || !text || !hasResponse || (options.requireTerminal && !terminalEvidence)) {
           candidateText = null;
+          candidateEvidence = null;
           return null;
         }
-        if (text !== candidateText) {
+        if (text !== candidateText || terminalEvidence !== candidateEvidence) {
           // New text restarts the window, so a stable-looking prefix cannot
           // resolve before the page or stream reports the actual end.
           candidateText = text;
+          candidateEvidence = terminalEvidence;
           candidateSince = now();
           return null;
         }
@@ -678,7 +681,7 @@
   }
 
   // Stamped at export time; every adapter reports this one value.
-  const BUILD = "532152df0aa1";
+  const BUILD = "caeedf2c01eb";
 
   globalThis.FancyGPTSiteKit = {
     build: BUILD,

@@ -243,7 +243,12 @@
             reportActivity();
             growth.push({ms: Date.now() - startedAt, chars: length});
           });
+          // loadend also fires after abort/error/timeout. Only a successful
+          // load can certify that an HTTP response body reached its end.
+          let loaded = false;
+          this.addEventListener("load", () => { loaded = true; });
           this.addEventListener("loadend", () => {
+            const completed = loaded && this.status >= 200 && this.status < 300;
             let length = 0;
             try { length = (this.responseText ?? "").length; } catch (_) {}
             /* A body that grew is a candidate for carrying the reply.
@@ -258,7 +263,7 @@
             // Requiring two treats a body delivered in two pieces as if it had
             // arrived whole, which is the opposite of what was measured.
             const grewWhileLoading = growth.length > 0 && growth[0].chars < length;
-            if (grewWhileLoading && length <= CAPTURE_BYTES) {
+            if (completed && (grewWhileLoading || path.endsWith("/StreamGenerate")) && length <= CAPTURE_BYTES) {
               let body = "";
               try { body = this.responseText ?? ""; } catch (_) {}
               if (body) {
@@ -285,6 +290,7 @@
               // A first sample that already holds everything means it was not
               // streamed to us, however it travelled on the wire.
               progressive: grewWhileLoading,
+              completed,
             });
           });
         }

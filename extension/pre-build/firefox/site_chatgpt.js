@@ -168,6 +168,33 @@
     return candidates[0] ?? null;
   }
 
+  // A response toolbar is a positive site state, unlike a quiet text
+  // prefix or a temporarily absent Stop button. DIL has separate prompt and
+  // assistant toolbars in the same accepted-turn container. The assistant
+  // toolbar contains enabled toggle and menu actions; the prompt one does not.
+  function responseTerminalEvidence(turn, anchor) {
+    if (!turn) return null;
+    const root = anchor?.container ?? turn;
+    if (!root.contains(turn)) return null;
+    const ready = button => kit.visible(button) && !button.disabled &&
+      button.getAttribute("aria-disabled") !== "true";
+    for (const group of root.querySelectorAll("[data-markdown-copy]")) {
+      if (group.contains(turn) || turn.contains(group) || group.closest("[data-user-message-bubble]")) continue;
+      const buttons = [...group.querySelectorAll("button")].filter(ready);
+      if (buttons.some(b => b.getAttribute("aria-pressed") != null) &&
+          buttons.some(b => b.getAttribute("aria-haspopup") != null)) {
+        return "bound-assistant-actions";
+      }
+    }
+    // Legacy markup exposes the assistant turn's own action test IDs.
+    if (!anchor && firstVisible(['button[data-testid="copy-turn-action-button"]'], turn) &&
+        firstVisible(['button[data-testid="good-response-turn-action-button"]',
+          'button[data-testid="bad-response-turn-action-button"]'], turn)) {
+      return "bound-legacy-actions";
+    }
+    return null;
+  }
+
   function currentConversationId() {
     const match = location.pathname.match(/^\/c\/([a-zA-Z0-9-]+)/);
     return match ? match[1] : null;
@@ -465,7 +492,7 @@
     // stalls despite ticks, the fault is in what we do when we wake.
     let tickCount = 0;
     let wakeCount = 0;
-    const hardDeadline = deadline.deadlineAt;
+    const hardDeadline = nativeSubmit && options.eventDrivenResponse ? Infinity : deadline.deadlineAt;
     let lastActivityAt = Date.now();
     let lastNetworkActivityAt = null;
     let lastSeenText = null;
@@ -488,7 +515,8 @@
     };
     if (submittedUserTurnId === "dil-prompt") submittedUserTurnId = null;
     let lastReported = null;
-    const gate = createCompletionGate({stabilityMs: options?.completionStabilityMs ?? 1200});
+    const gate = createCompletionGate({stabilityMs: options?.completionStabilityMs ?? 1200, requireTerminal: nativeSubmit});
+    let terminalEvidence = null;
     const activity = createActivityWaiter();
     // A document that goes hidden stops being painted, and this site renders
     // its reply progressively, so the turn has to be able to say that happened.
@@ -500,6 +528,9 @@
     const release = () => { activity.stop(); visibility.stop(); if (stopObserving) stopObserving(); };
     while (Date.now() < hardDeadline && Date.now() - lastActivityAt < idleLimitMs) {
       const evaluateStartedAt = Date.now();
+      options?.onResponsePoll?.();
+      // Reasoning can be active before the assistant response node exists.
+      if (isGenerating()) lastActivityAt = Date.now();
       const networkAt = options?.networkActivityAt?.();
       if (networkAt != null && networkAt !== lastNetworkActivityAt) {
         lastNetworkActivityAt = networkAt;
@@ -627,7 +658,9 @@
         // happens to be JSON. Focused answers and local models may use Markdown.
         const hasResponse = Boolean(text && text.trim());
         // The matching reply stream can finish while the hidden page is frozen.
-        const pageSettled = gate.observe({text, active, hasResponse});
+        terminalEvidence = nativeSubmit && boundTurns.length === 1
+          ? responseTerminalEvidence(boundTurns[0], dilAnchor) : null;
+        const pageSettled = gate.observe({text, active, hasResponse, terminalEvidence});
         const settled = pageSettled ?? (!requirePromptAnchor && streamSaysDone ? {text: text ?? ""} : null);
         if (settled) {
           maxEvaluateMs = Math.max(maxEvaluateMs, Date.now() - evaluateStartedAt);
@@ -637,6 +670,7 @@
             maxEvaluateMs, waiter: activity.stats(), completionCandidateAgeMs: gate.candidateAgeMs,
             pageState: visibility.state,
             anchoredResponse: Boolean(dilAnchor || anchorIndex >= 0),
+            terminalEvidence,
             // Which of the two said the turn was over, so a page that is never
             // painted shows up as the norm it is rather than as a mystery.
             settledBy: pageSettled ? "page" : "stream",
@@ -678,6 +712,7 @@
       newTurnsWithText: newTurns.filter(id => assistantText(id)).length,
       generating: isGenerating(),
       lastNetworkActivityAgeMs: lastNetworkActivityAt == null ? null : Date.now() - lastNetworkActivityAt,
+      terminalEvidence,
       candidatePending: gate.pending,
       completionCandidateAgeMs: gate.candidateAgeMs,
       submitAttempts,

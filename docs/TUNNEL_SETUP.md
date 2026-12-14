@@ -89,3 +89,22 @@ Loopback does not isolate other users on a shared host; arrange OS-level access
 isolation before unattended operation with sensitive profiles. Do not automate
 login or bypass access challenges. Restarting a browser session may require
 manual reauthentication.
+
+
+### Native ChatGPT/Gemini response lifecycle
+
+The local CDP driver binds a response to its accepted user turn. For the
+measured native layouts, completion requires the corresponding assistant's
+terminal action controls, no active generation, and a short final DOM read
+consistency window. A quiet prefix or an unrelated request ending is not
+completion. Network decoding remains subject to identity and integrity checks.
+
+For these two native sites, `FANCY_GPT_BROWSER_TIMEOUT` bounds preparation
+and confirmed submission. After acceptance it is an inactivity/observer
+liveness budget, not an absolute duration limit. Positive generation
+activity may continue beyond it. An explicit cancel still stops the turn;
+a lost observer is reported as a failure, not a completed response, and
+does not automatically click Stop. Other drivers retain their existing
+deadline contracts. MCP client transport deadlines are separate from model
+completion; durable pending-job recovery across client disconnects is not
+provided by this change.

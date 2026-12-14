@@ -53,7 +53,16 @@ function runHook({response}) {
         this.readyState = 3;
         for (const h of this.listeners.readystatechange ?? []) h();
       }
-      finish(text) { this.responseText = text; for (const h of this.listeners.loadend ?? []) h(); }
+      finish(text) {
+        this.responseText = text;
+        for (const h of this.listeners.load ?? []) h();
+        for (const h of this.listeners.loadend ?? []) h();
+      }
+      abort(text) {
+        this.responseText = text;
+        for (const h of this.listeners.abort ?? []) h();
+        for (const h of this.listeners.loadend ?? []) h();
+      }
       static sent = [];
     },
     WebSocket: class FakeSocket {
@@ -199,6 +208,27 @@ async function main() {
     assert(!JSON.stringify(reports).includes("the rest"), "growth is measured, never carried out");
     assert(posted.some(item => item.kind === "activity" && item.transport === "xhr"),
       "XHR growth refreshes the turn's idle clock");
+  });
+
+  await test("XHR abort cannot certify terminal response even with HTTP 200 and partial bytes", async () => {
+    const {context, posted} = runHook({response: sseResponse(["{}"])});
+    const xhr = new context.window.XMLHttpRequest();
+    xhr.open("POST", "https://gemini.google.com/_/BardChatUi/data/StreamGenerate");
+    xhr.send();
+    xhr.grow("prefix");
+    xhr.abort("prefix and incomplete reply");
+    assert(!posted.some(x => x.kind === "body" || (x.kind === "finished" && x.sawDone)), "aborted body is not final");
+    assertEqual(posted.find(x => x.kind === "xhr").completed, false, "transport termination is not success");
+  });
+
+  await test("known reply endpoint can finish in a single XHR body", async () => {
+    const {context, posted} = runHook({response: sseResponse(["{}"])});
+    const xhr = new context.window.XMLHttpRequest();
+    xhr.open("POST", "https://gemini.google.com/_/BardChatUi/data/StreamGenerate");
+    xhr.send();
+    xhr.finish("complete response");
+    assertEqual(posted.find(x => x.kind === "xhr").completed,true,"successful load");
+    assert(posted.some(x => x.kind === "finished" && x.sawDone),"successful reply transport ends");
   });
 
   await test("only a body that grew is carried out of the page", async () => {

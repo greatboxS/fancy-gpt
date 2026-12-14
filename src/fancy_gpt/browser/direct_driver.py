@@ -38,7 +38,7 @@ _ID = re.compile(r"[a-zA-Z0-9-]{8,64}\Z")
 # implements only the dispatcher contract and has no access to host privileges.
 # Python drives the tick (not a throttled page timer) and owns cancellation.
 _SHIM = """
-const state = {result: null, progress: null, handler: null, tick: null, jobId: null, click: null, submitted: false, phase: "composer-discovery", verifiedPromptId: null, waiters: []};
+const state = {result: null, progress: null, handler: null, tick: null, jobId: null, click: null, submitted: false, phase: "composer-discovery", verifiedPromptId: null, responseHeartbeat: 0, waiters: []};
 // Resolve through the adapter's own selector priority, never a second
 // independent selector set or a stale element handle.
 function uniqueLocator(element, selectors) {
@@ -57,6 +57,7 @@ function queueAction(action) {
 globalThis.FancyGPTDirectTransport = {
 wait(ms) { return new Promise(resolve => state.waiters.push({at: Date.now() + ms, resolve})); },
 onPhase(phase) { state.phase = phase; },
+onResponsePoll() { state.responseHeartbeat += 1; },
 verifiedPromptId() { return state.verifiedPromptId; },
 submitControl(element, selectors, composer, composerSelectors) {
   return queueAction({kind:"click", selector:uniqueLocator(element, selectors),
@@ -92,7 +93,7 @@ globalThis.FancyGPTDirect = {
     state.waiters = state.waiters.filter(w => w.at > now);
     for (const waiter of ready) waiter.resolve();
     if (state.tick) state.tick();
-    return {result: state.result, progress: state.progress, clickPending: !!state.click, actionKind: state.click?.kind ?? null, selector:state.click?.selector ?? null, composerSelector:state.click?.composerSelector ?? null, submitted: state.submitted, phase: state.phase};
+    return {result: state.result, progress: state.progress, clickPending: !!state.click, actionKind: state.click?.kind ?? null, selector:state.click?.selector ?? null, composerSelector:state.click?.composerSelector ?? null, submitted: state.submitted, phase: state.phase, responseHeartbeat: state.responseHeartbeat};
   },
   clickDone(error) {
     if (!state.click) return;
@@ -334,14 +335,22 @@ class DirectBrowserDriver:
         if (turn.site or "chatgpt") == "chatgpt":
             lease.page.on("request", observe_request)
         published_prompt_id = None
+        event_driven = (turn.site or "chatgpt") in {"chatgpt", "gemini"}
         lease.page.evaluate("message => globalThis.FancyGPTDirect.run(message)", {
             "type": "fancy_execute_turn", "jobId": turn.turn_id, "site": turn.site,
             "prompt": prompt, "timeoutMs": max(1, int(remaining * 1000)),
             "continuing": bool(turn.conversation_id),
             "temporary": turn.conversation_mode == "temporary" and not turn.conversation_id,
             "generationEpoch": turn.generation_epoch,
+            "eventDrivenResponse": event_driven,
+            "responseIdleTimeoutMs": max(1000, int(timeout_s * 1000)),
         })
         cancel_sent = False
+        response_heartbeat = None
+        # Once accepted, timeout_s is an inactivity/observer-liveness budget,
+        # not a maximum duration of model generation. A live adapter can
+        # observe a reasoning turn indefinitely; explicit cancellation still
+        # has its own bounded cleanup deadline.
         # Allow a bounded cleanup grace period only for cancellation, not for
         # ordinary turns. A cancelled generation must never look successful.
         while time.monotonic() < deadline:
@@ -359,7 +368,13 @@ class DirectBrowserDriver:
                     published_prompt_id = ident
             snapshot = lease.page.evaluate("() => globalThis.FancyGPTDirect.poll()")
             lease.progress = snapshot.get("progress")
+            was_accepted = lease.accepted
             lease.accepted = lease.accepted or bool(snapshot.get("submitted"))
+            heartbeat = snapshot.get("responseHeartbeat")
+            if event_driven and lease.accepted and not cancel_sent:
+                if not was_accepted or heartbeat != response_heartbeat:
+                    deadline = time.monotonic() + max(5.0, timeout_s)
+                response_heartbeat = heartbeat
             lease.phase = snapshot.get("phase") or lease.phase
             if snapshot.get("clickPending") and not cancel_sent:
                 # Locator actions re-resolve on rerender and wait for the
@@ -456,13 +471,18 @@ class DirectBrowserDriver:
             time.sleep(0.2)
         if lease.cancelled.is_set():
             raise BrowserTurnCancelled(reason=lease.reason, partial_text=lease.progress or "")
-        # No blind retry: the request may already have been submitted.
-        try:
-            lease.page.evaluate("() => globalThis.FancyGPTDirect.cancel()")
-        except Exception:
-            pass
+        # A lost response observer is not a model completion or a request
+        # rejection. Do not issue Stop after a confirmed native submission.
+        # The caller still owns tab cleanup and explicit cancellation.
+        if not (event_driven and lease.accepted):
+            try:
+                lease.page.evaluate("() => globalThis.FancyGPTDirect.cancel()")
+            except Exception:
+                pass
+        reason = ("response observer heartbeat lost" if event_driven and lease.accepted
+                  else "direct browser turn deadline expired")
         raise TimeoutError(
-            f"direct browser turn deadline expired (submission accepted={lease.accepted}, "
+            f"{reason} (submission accepted={lease.accepted}, "
             f"progress chars={len(lease.progress or '')}); submission={lease.submission_diagnostics()}"
         )
 

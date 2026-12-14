@@ -144,6 +144,19 @@
     return matches[0] ?? null;
   }
 
+  // Measured on live Gemini: message-actions is inserted into the bound
+  // model-response when generation finishes. Do not treat a quiet prefix
+  // or an unrelated query's actions as completion.
+  function responseTerminalEvidence(turn) {
+    if (!turn?.id) return null;
+    const model = turn.container?.querySelector("model-response");
+    const actions = model?.querySelector("message-actions");
+    if (!actions || !kit.visible(actions)) return null;
+    return [...actions.querySelectorAll("button")].some(b =>
+      kit.visible(b) && !b.disabled && b.getAttribute("aria-disabled") !== "true")
+      ? "bound-message-actions" : null;
+  }
+
   function responseInQueryTurn(turn) {
     // An optimistic query may be rendered before the server assigns an ID.
     // It proves the page took the input, but does not authorize returning an
@@ -317,13 +330,14 @@
     // that knows whether it is still working.
     const requestedIdleLimit = Number(options?.idleTimeoutMs ?? 90000);
     const idleLimitMs = Number.isFinite(requestedIdleLimit) ? Math.max(1000, requestedIdleLimit) : 90000;
-    const hardDeadline = deadline.deadlineAt;
+    const hardDeadline = nativeSubmit && options.eventDrivenResponse ? Infinity : deadline.deadlineAt;
     let lastActivityAt = Date.now();
     let lastNetworkActivityAt = null;
     let lastSeenText = null;
     const readReply = () => nativeSubmit ? responseInQueryTurn(currentQuery()) : latestResponseText(baselineCount);
     let lastReported = null;
-    const gate = createCompletionGate({stabilityMs: options?.completionStabilityMs ?? 1200});
+    const gate = createCompletionGate({stabilityMs: options?.completionStabilityMs ?? 1200, requireTerminal: nativeSubmit});
+    let terminalEvidence = null;
     const activity = createActivityWaiter();
     let tickCount = 0;
     let loopIterations = 0;
@@ -342,6 +356,7 @@
     const release = () => { activity.stop(); if (stopObserving) stopObserving(); };
     while (Date.now() < hardDeadline && Date.now() - lastActivityAt < idleLimitMs) {
       const evaluateStartedAt = Date.now();
+      options?.onResponsePoll?.();
       const networkAt = options?.networkActivityAt?.();
       if (networkAt != null && networkAt !== lastNetworkActivityAt) {
         lastNetworkActivityAt = networkAt;
@@ -358,7 +373,9 @@
           stoppedGeneration: stopped,
         };
       }
-      const text = readReply();
+      const boundQuery = nativeSubmit ? currentQuery() : null;
+      const text = nativeSubmit ? responseInQueryTurn(boundQuery) : readReply();
+      terminalEvidence = nativeSubmit ? responseTerminalEvidence(boundQuery) : null;
       // The stop control also vanishes between a search or tool phase and the
       // text that follows, so its absence alone must not end the turn.
       const active = isGenerating();
@@ -372,13 +389,14 @@
         && finishedAt.sawDone === true
         && Number.isFinite(finishedAt.at)
         && Date.now() - finishedAt.at >= (options?.streamFinishGraceMs ?? 1200);
-      const pageSettled = gate.observe({text, active, hasResponse});
+      const pageSettled = gate.observe({text, active, hasResponse, terminalEvidence});
       if (pageSettled || (!nativeSubmit && streamSaysDone)) {
         maxEvaluateMs = Math.max(maxEvaluateMs, Date.now() - evaluateStartedAt);
         const diagnostics = {
           ticksReceived: tickCount, loopIterations,
           maxEvaluateMs, waiter: activity.stats(), completionCandidateAgeMs: gate.candidateAgeMs,
           anchoredResponse: Boolean(submittedQueryId),
+          terminalEvidence,
         };
         release();
         return {
@@ -401,7 +419,7 @@
         : `Gemini response stalled: no activity for ${idleFor}s; `)
       + JSON.stringify({
         ticksReceived: tickCount, loopIterations, maxEvaluateMs,
-        waiter: activity.stats(), candidatePending: gate.pending,
+        waiter: activity.stats(), terminalEvidence, candidatePending: gate.pending,
         lastNetworkActivityAgeMs: lastNetworkActivityAt == null ? null : Date.now() - lastNetworkActivityAt,
         completionCandidateAgeMs: gate.candidateAgeMs,
       }));

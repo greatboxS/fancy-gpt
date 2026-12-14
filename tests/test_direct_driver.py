@@ -316,3 +316,47 @@ def test_gemini_cleanup_only_owns_exact_unsent_draft(owned, changed, clicked, na
     assert fills == ([""] if cleared else [])
     assert page.closed
     d.stop()
+
+
+@pytest.mark.parametrize("site", ["chatgpt", "gemini"])
+@pytest.mark.parametrize("observer_alive", [True, False])
+def test_native_response_uses_observer_liveness_not_absolute_deadline(monkeypatch, site, observer_alive):
+    from types import SimpleNamespace
+    import fancy_gpt.browser.direct_driver as module
+
+    clock = [0.0]
+    monkeypatch.setattr(module, "time", SimpleNamespace(
+        monotonic=lambda: clock[0],
+        sleep=lambda _seconds: clock.__setitem__(0, clock[0] + 1.0),
+    ))
+    rt = Runtime()
+    d = DirectBrowserDriver(rt, endpoint="local")
+    d.start()
+    turn = d.begin_turn(request_id="event-driven", stage="focused", site=site)
+    page = rt.pages[0]
+    original = page.evaluate
+    polls = [0]
+    def evaluate(expr, arg=None):
+        if ".poll(" not in expr:
+            return original(expr, arg)
+        polls[0] += 1
+        result = ({"ok": True, "text": "final", "responseIdentity": "bound"}
+                  if observer_alive and polls[0] >= 12 else None)
+        return {"submitted": True, "phase": "response",
+                "responseHeartbeat": polls[0] if observer_alive else 1,
+                "result": result}
+    page.evaluate = evaluate
+    d.submit(turn, "hello")
+    try:
+        if observer_alive:
+            assert d.wait_for_response(turn, timeout_s=2).text == "final"
+            assert clock[0] > 5
+        else:
+            with pytest.raises(TimeoutError, match="response observer heartbeat lost"):
+                d.wait_for_response(turn, timeout_s=2)
+            assert not page.cancelled, "observer failure must not click Stop on accepted prompt"
+        assert page.dispatches[0]["eventDrivenResponse"] is True
+        assert page.dispatches[0]["responseIdleTimeoutMs"] == 2000
+        assert len(page.dispatches) == 1
+    finally:
+        d.stop()
