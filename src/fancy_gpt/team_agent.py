@@ -169,7 +169,7 @@ Return ONLY one JSON object matching this schema:
         provider: AutomaticModelProvider,
         *,
         request_id: str | None = None,
-        on_raw_response: Callable[[str], None] | None = None,
+        on_raw_response: Callable[[str, int], None] | None = None,
     ) -> AgentOutcome:
         request = self.build_request(assignment, request_id=request_id)
         started = False
@@ -177,36 +177,48 @@ Return ONLY one JSON object matching this schema:
             provider.start()
             started = True
             response: AutomatedModelResponse = provider.execute(request)
-            (payload, blocks), response = parse_or_reask(
+            def validate_outcome(parsed):
+                payload, blocks = parsed
+                outcome = AgentOutcome.model_validate(payload)
+                if outcome.code_change is not None:
+                    outcome = outcome.model_copy(
+                        update={"code_change": outcome.code_change.resolved(blocks)}
+                    )
+                if outcome.request_id != request.request_id:
+                    raise ValueError("agent outcome request_id mismatch")
+                if outcome.session_id != assignment.session.session_id:
+                    raise ValueError("agent outcome session_id mismatch")
+                if outcome.work_item_id != assignment.work_item_id:
+                    raise ValueError("agent outcome work_item_id mismatch")
+                if outcome.role != assignment.role:
+                    raise ValueError("agent outcome role mismatch")
+                allowed = set(assignment.relevant_context.principles.expansion_triggers)
+                for expansion in outcome.relevance_assessment.necessary_expansions:
+                    if expansion.trigger not in allowed:
+                        raise ValueError(
+                            f"agent outcome used disallowed expansion trigger: {expansion.trigger.value}"
+                        )
+                if (
+                    not outcome.relevance_assessment.within_requested_scope
+                    and not outcome.relevance_assessment.necessary_expansions
+                ):
+                    raise ValueError("out-of-scope agent outcome must justify material expansion")
+                return outcome
+
+            outcome, response = parse_or_reask(
                 provider,
                 request,
                 response,
                 parse_json_object_with_blocks,
+                validate=validate_outcome,
                 # Every attempt is persisted: a malformed reply nobody
                 # kept is a failure nobody can diagnose.
                 on_response=(
-                    (lambda reply, _attempt: on_raw_response(reply.raw_text))
+                    (lambda reply, attempt: on_raw_response(reply.raw_text, attempt))
                     if on_raw_response is not None
                     else None
                 ),
             )
-            outcome = AgentOutcome.model_validate(payload)
-            if outcome.code_change is not None:
-                outcome = outcome.model_copy(update={"code_change": outcome.code_change.resolved(blocks)})
-            if outcome.request_id != request.request_id:
-                raise ValueError("agent outcome request_id mismatch")
-            if outcome.session_id != assignment.session.session_id:
-                raise ValueError("agent outcome session_id mismatch")
-            if outcome.work_item_id != assignment.work_item_id:
-                raise ValueError("agent outcome work_item_id mismatch")
-            if outcome.role != assignment.role:
-                raise ValueError("agent outcome role mismatch")
-            allowed = set(assignment.relevant_context.principles.expansion_triggers)
-            for expansion in outcome.relevance_assessment.necessary_expansions:
-                if expansion.trigger not in allowed:
-                    raise ValueError(f"agent outcome used disallowed expansion trigger: {expansion.trigger.value}")
-            if not outcome.relevance_assessment.within_requested_scope and not outcome.relevance_assessment.necessary_expansions:
-                raise ValueError("out-of-scope agent outcome must justify material expansion")
             if response.conversation_id:
                 outcome = outcome.model_copy(update={"conversation_binding": response.conversation_id})
             return outcome

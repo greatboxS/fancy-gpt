@@ -18,13 +18,18 @@
       return [];
     }
   };
-  const textOf = node => (node?.innerText ?? node?.textContent ?? "").trim();
+  const textOf = node => {
+    const raw = typeof kit.readLiveText === "function"
+      ? kit.readLiveText(node)
+      : (node?.innerText ?? node?.textContent ?? "");
+    return String(raw ?? "").trim();
+  };
   const thinkingOnly = text => {
     const value = String(text ?? "").trim();
     return value.length <= 120 && /^(thinking|reasoning|analyzing|searching|思考中|正在思考)[.…。\s]*$/i.test(value);
   };
 
-  const submitComposer = async (composer, selectors) => {
+  const submitComposer = async (composer, selectors, deadline) => {
     // Give reactive UIs a moment to enable/render their send control after the
     // input event. Kimi uses a clickable div container, while Grok currently
     // exposes a normal button.
@@ -41,7 +46,11 @@
       return null;
     };
     let send = null;
-    try { send = await waitFor(enabledControl, 5000, "enabled send control unavailable"); } catch (_) {}
+    try {
+      send = await deadline.wait(enabledControl, 5000, "enabled send control unavailable");
+    } catch (error) {
+      if (deadline.remainingMs() <= 0) throw error;
+    }
     if (send) { send.click(); return true; }
     const form = composer.closest?.("form");
     if (form?.requestSubmit) { form.requestSubmit(); return true; }
@@ -60,7 +69,9 @@
     const responseNodes = () => visibleNodes(config.responses).filter(node =>
       !(config.excludeResponses ?? []).some(selector => node.closest?.(selector))
     );
-    const isGenerating = () => Boolean(firstVisible(config.stop) || document.querySelector('[aria-busy="true"]'));
+    const isGenerating = () => Boolean(
+      firstVisible(config.stop) || firstVisible(config.generating ?? ['[aria-busy="true"]'])
+    );
     const conversationId = () => location.pathname.split('/').filter(Boolean).at(-1) || null;
 
     async function healthCheck() {
@@ -89,14 +100,16 @@
 
     async function executeTurn(prompt, timeoutMs, onProgress, options = {}) {
       if (!hostOk()) throw new Error(`FancyGPT ${id} adapter loaded on unexpected host`);
-      let composer = await waitFor(() => firstVisible(config.composer), 20000, `${id} composer unavailable; sign in first`);
+      const deadline = kit.createDeadline(timeoutMs, id);
+      const waitWithinDeadline = deadline.wait;
+      let composer = await waitWithinDeadline(() => firstVisible(config.composer), 20000, `${id} composer unavailable; sign in first`);
       if (config.prepareConversation) {
-        await config.prepareConversation({options, waitFor, firstVisible});
+        await config.prepareConversation({options, waitFor: waitWithinDeadline, firstVisible});
         // Mode switches are SPA navigations on Grok. React replaces the whole
         // composer while the old element remains a valid-looking JS object;
         // writing to that detached node submits an empty turn. Resolve it again
         // only after the requested conversation mode has settled.
-        composer = await waitFor(() => firstVisible(config.composer), 10000, `${id} composer unavailable after mode switch`);
+        composer = await waitWithinDeadline(() => firstVisible(config.composer), 10000, `${id} composer unavailable after mode switch`);
       }
       if (options?.continuing) {
         // On a resumed conversation the composer hydrates before the old
@@ -105,7 +118,7 @@
         // stopped changing before submitting the continuation.
         let signature = null;
         let stableSince = Date.now();
-        await waitFor(() => {
+        await waitWithinDeadline(() => {
           const nodes = responseNodes();
           const next = `${nodes.length}:${nodes.map(node => textOf(node).length).join(",")}`;
           if (next !== signature) { signature = next; stableSince = Date.now(); }
@@ -116,10 +129,10 @@
       const baseline = baselineNodes.size;
       const expectedRequestId = String(prompt).match(/"request_id"\s*:\s*"([A-Za-z0-9_-]+)"/)?.[1] ?? null;
       setComposer(composer, prompt);
-      await submitComposer(composer, config.send);
+      await submitComposer(composer, config.send, deadline);
       options?.onSubmitted?.();
 
-      const gate = createCompletionGate({stabilityMs: 1500});
+      const gate = createCompletionGate({stabilityMs: options?.completionStabilityMs ?? 1500});
       const activity = createActivityWaiter();
       let lastText = null;
       let lastActivity = Date.now();
@@ -148,8 +161,9 @@
       };
       const stopObserving = onProgress ? observeText(latest, onProgress) : null;
       const release = () => { activity.stop(); if (stopObserving) stopObserving(); };
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline && Date.now() - lastActivity < 90000) {
+      const requestedIdleLimit = Number(options?.idleTimeoutMs ?? 90000);
+      const idleLimitMs = Number.isFinite(requestedIdleLimit) ? Math.max(1000, requestedIdleLimit) : 90000;
+      while (Date.now() < deadline.deadlineAt && Date.now() - lastActivity < idleLimitMs) {
         const networkAt = options?.networkActivityAt?.();
         if (networkAt != null && networkAt !== lastNetworkActivityAt) {
           lastNetworkActivityAt = networkAt;
@@ -170,7 +184,7 @@
         const active = isGenerating()
           || (lastNetworkActivityAt != null && Date.now() - lastNetworkActivityAt < 1200);
         if (active || text !== lastText) { lastActivity = Date.now(); lastText = text; }
-        if (gate.observe({text, active, complete: Boolean(text)})) {
+        if (gate.observe({text, active, hasResponse: Boolean(text && text.trim())})) {
           release();
           return {text, responseIdentity: `${id}-${baseline + 1}`,
                   conversationId: options?.temporary ? null : conversationId()};

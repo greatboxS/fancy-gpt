@@ -7,7 +7,7 @@
          observeText, createCompletionGate, createActivityWaiter, watchVisibility} = kit;
 
   const SELECTORS = {
-    composer: ["#prompt-textarea", "textarea", '[contenteditable="true"]'],
+    composer: ["#prompt-textarea", 'main [contenteditable="true"][role="textbox"]', "textarea", '[contenteditable="true"]'],
     send: ['button[data-testid="send-button"]', 'button[aria-label*="Send"]'],
     stop: ['button[data-testid="stop-button"]', 'button[aria-label*="Stop"]'],
     // Other ways the page says it is still working. The stop control alone is
@@ -42,11 +42,7 @@
    * text to stop changing.
    */
   function isGenerating() {
-    if (firstVisible(SELECTORS.stop)) return true;
-    for (const selector of SELECTORS.generating) {
-      try { if (document.querySelector(selector)) return true; } catch (_) {}
-    }
-    return false;
+    return Boolean(firstVisible(SELECTORS.stop) || firstVisible(SELECTORS.generating));
   }
 
   function sendControl(composer) {
@@ -68,14 +64,28 @@
   }
 
   function turnElements() {
-    return [...document.querySelectorAll(SELECTORS.turns)];
+    const legacy = [...document.querySelectorAll(SELECTORS.turns)];
+    // Current ChatGPT DIL rendering exposes a stable message id on the
+    // response root instead of the legacy turn attributes.
+    const dil = [...document.querySelectorAll("[data-dil-response][data-dil-message-id]")]
+      .filter(node => !legacy.some(parent => parent.contains?.(node)));
+    const nodes = [...legacy, ...dil];
+    if (legacy.length && dil.length) nodes.sort((a, b) =>
+      a.compareDocumentPosition?.(b) & 4 ? -1 : 1);
+    return nodes;
+  }
+
+  function turnId(el) {
+    return el.getAttribute("data-turn-id") ||
+      (el.getAttribute("data-dil-message-id") ? "dil:" + el.getAttribute("data-dil-message-id") : null);
   }
 
   function turnIds() {
-    return turnElements().map(el => el.getAttribute("data-turn-id")).filter(Boolean);
+    return turnElements().map(turnId).filter(Boolean);
   }
 
   function turnRole(turn) {
+    if (turn?.getAttribute?.("data-dil-message-id") && turn.matches?.("[data-dil-response]")) return "assistant";
     const direct = turn?.getAttribute?.("data-message-author-role");
     if (direct) return direct;
     if (turn?.querySelector?.('[data-message-author-role="user"]')) return "user";
@@ -85,17 +95,20 @@
 
   function newestSubmittedUserTurnId(baseline) {
     const freshUsers = turnElements().filter(turn => {
-      const id = turn.getAttribute("data-turn-id");
+      const id = turnId(turn);
       return Boolean(id) && !baseline.has(id) && turnRole(turn) === "user";
     });
-    return freshUsers.length ? freshUsers[freshUsers.length - 1].getAttribute("data-turn-id") : null;
+    return freshUsers.length ? turnId(freshUsers[freshUsers.length - 1]) : null;
   }
 
-  function assistantText(turnId) {
-    const turns = [...document.querySelectorAll(SELECTORS.turns)].filter(el => el.getAttribute("data-turn-id") === turnId);
+  function assistantText(identity) {
+    const turns = turnElements().filter(el => turnId(el) === identity);
     if (turns.length !== 1) return null;
     const turn = turns[0];
     const {readLiveText} = globalThis.FancyGPTSiteKit;
+    if (turn.getAttribute("data-dil-message-id") && turn.matches?.("[data-dil-response]")) {
+      return readLiveText(turn) || null;
+    }
     const role = turn.getAttribute("data-message-author-role");
     if (role === "assistant") {
       for (const selector of SELECTORS.assistantContent) {
@@ -136,7 +149,11 @@
 
   async function executeTurn(prompt, timeoutMs, onProgress, options = {}) {
     if (location.hostname !== "chatgpt.com") throw new Error("FancyGPT ChatGPT adapter loaded on unexpected host");
-    const composer = await waitFor(() => firstVisible(SELECTORS.composer), 20000, "ChatGPT composer unavailable; sign in first");
+    const deadline = kit.createDeadline(timeoutMs, "ChatGPT");
+    const waitWithinDeadline = deadline.wait;
+    const composer = await waitWithinDeadline(
+      () => firstVisible(SELECTORS.composer), 20000, "ChatGPT composer unavailable; sign in first"
+    );
     /* Remember what each turn said, not merely that it existed.
      *
      * A fast reply is not always a new turn: the page can answer by updating a
@@ -150,17 +167,24 @@
     // re-writing until the app acknowledges by revealing the send control.
     let send = null;
     let target = composer;
-    for (let attempt = 0; attempt < 6 && !send; ++attempt) {
+    for (let attempt = 0; attempt < 6 && !send && deadline.remainingMs() > 0; ++attempt) {
       target = firstVisible(SELECTORS.composer) || composer;
-      setComposer(target, prompt);
       try {
-        send = await waitFor(() => sendControl(target), 2500, "send control not ready yet");
+        if (typeof options?.fillComposer === "function") await options.fillComposer(target, prompt);
+        else setComposer(target, prompt);
+
+        send = await waitWithinDeadline(() => sendControl(target), 2500, "send control not ready yet");
       } catch (_) {
-        await new Promise(resolve => setTimeout(resolve, 600));
+        if (deadline.remainingMs() > 0) {
+          await new Promise(resolve => setTimeout(resolve, Math.min(600, deadline.remainingMs())));
+        }
       }
     }
     if (!send) {
-      throw new Error("ChatGPT send control unavailable: " + describeControls(target));
+      const reason = deadline.remainingMs() <= 0
+        ? "ChatGPT send control unavailable before the turn deadline expired: "
+        : "ChatGPT send control unavailable: ";
+      throw new Error(reason + describeControls(target));
     }
 
     /* Capture history only after the resumed composer is submit-ready.
@@ -183,21 +207,49 @@
      * Wait for the page to show that it took the prompt, and retry the click a
      * couple of times before reporting it as a rejected submission.
      */
-    // Deliberately synchronous: waitFor does not await its getter, so an
-    // async one would return a promise, which is always truthy, and every
-    // submission would look accepted.
-    const submitted = () => {
-      const current = firstVisible(SELECTORS.composer);
-      const composerText = current ? (current.value ?? current.textContent ?? "") : "";
-      // Any one of these means the app acted on the submission.
-      if (!composerText.includes(prompt.slice(0, 32))) return true;
-      if (isGenerating()) return true;
-      // A reply fast enough to land before the composer is observed as cleared
-      // still counts as acceptance.
-      return turnIds().some(id => {
+    /* Positive submission evidence only.
+     *
+     * A composer disappearing or being cleared is NOT proof of submission.
+     * ChatGPT can replace the composer while a resumed/new page hydrates; that
+     * used to make an ignored click look accepted and the worker then waited
+     * forever for a response to a prompt the site never received.
+     *
+     * The evidence below all require the page/network to have acted on this
+     * attempt: a new user turn, generation, a new/changed assistant turn, a
+     * fresh-conversation route, or network activity after the click while the
+     * composer no longer contains our prompt.
+     */
+    const conversationBeforeSubmit = currentConversationId();
+    let networkActivityBeforeSubmit = options?.networkActivityAt?.() ?? null;
+    const submissionEvidence = () => {
+      const userTurnId = newestSubmittedUserTurnId(baseline);
+      if (userTurnId) return {kind: "user-turn", userTurnId};
+      // A generic busy marker can be present during hydration even while
+      // the prompt is still sitting unsent in the composer.
+      const currentComposer = firstVisible(SELECTORS.composer);
+      const currentText = currentComposer ? (currentComposer.value ?? currentComposer.textContent ?? "") : "";
+      if (!options?.submitControl && isGenerating() && !currentText.includes(prompt.slice(0, 32))) {
+        return {kind: "generating"};
+      }
+      const assistantChanged = turnIds().some(id => {
         const text = assistantText(id);
         return Boolean(text) && (!baseline.has(id) || baseline.get(id) !== text);
       });
+      if (assistantChanged) return {kind: "assistant-turn"};
+      const conversationNow = currentConversationId();
+      if (conversationNow != null && conversationNow !== conversationBeforeSubmit) {
+        return {kind: "conversation-route"};
+      }
+      const current = firstVisible(SELECTORS.composer);
+      const composerText = current ? (current.value ?? current.textContent ?? "") : "";
+      const networkNow = options?.networkActivityAt?.() ?? null;
+      const networkAdvanced =
+        networkNow != null
+        && (networkActivityBeforeSubmit == null || networkNow > networkActivityBeforeSubmit);
+      if (networkAdvanced && !composerText.includes(prompt.slice(0, 32))) {
+        return {kind: "network-and-cleared"};
+      }
+      return null;
     };
 
     /* Never submit a composer the user has typed into since we wrote to it.
@@ -218,8 +270,13 @@
       }
     };
 
-    let accepted = false;
-    for (let attempt = 0; attempt < 3 && !accepted; ++attempt) {
+    let acceptedEvidence = null;
+    let submitAttempts = 0;
+    // Direct CDP can issue a real browser click. An uncertain native click
+    // must not be retried: the page may already have accepted the request.
+    const nativeSubmit = typeof options?.submitControl === "function";
+    const maxSubmitAttempts = nativeSubmit ? 1 : 3;
+    for (let attempt = 0; attempt < maxSubmitAttempts && acceptedEvidence == null && deadline.remainingMs() > 0; ++attempt) {
       if (userTouchedComposer) {
         releaseComposerWatch();
         throw new Error("ChatGPT composer was edited by the user after the prompt was written; refusing to submit");
@@ -228,31 +285,74 @@
       // possible cancellation: nothing was submitted, so there is nothing
       // uncertain about it.
       if (options?.isCancelled?.()) {
+        releaseComposerWatch();
         return {
           text: "", responseIdentity: "chatgpt-cancelled",
           conversationId: currentConversationId(), cancelled: true,
           stoppedGeneration: stopGeneration(SELECTORS.stop),
         };
       }
+
+      /* Re-acquire everything for every retry. A hydration/rerender can detach
+       * the exact composer/button nodes that looked valid on the previous
+       * attempt. Reusing those nodes is the intermittent "click did nothing"
+       * failure seen in live Edge automation. */
       if (attempt > 0) {
-        const again = sendControl(target) || firstVisible(SELECTORS.send);
-        if (!again) break;
-        again.click();
-      } else {
-        send.click();
+        const evidenceBeforeRetry = submissionEvidence();
+        if (evidenceBeforeRetry) {
+          acceptedEvidence = evidenceBeforeRetry;
+          break;
+        }
+        target = await waitWithinDeadline(
+          () => firstVisible(SELECTORS.composer),
+          2500,
+          "ChatGPT composer unavailable while retrying submission"
+        );
+        setComposer(target, prompt);
+        send = await waitWithinDeadline(
+          () => sendControl(target) || firstVisible(SELECTORS.send),
+          2500,
+          "ChatGPT send control unavailable while retrying submission"
+        );
+        // The network baseline belongs to this exact retry, not to unrelated
+        // hydration/background traffic that happened after the prior click.
+        networkActivityBeforeSubmit = options?.networkActivityAt?.() ?? networkActivityBeforeSubmit;
       }
+
+      submitAttempts = attempt + 1;
+      if (nativeSubmit) await options.submitControl(send);
+      else send.click();
       try {
-        await waitFor(submitted, 3000, "not accepted yet");
-        accepted = true;
-      } catch (_) { /* try again */ }
+        acceptedEvidence = await waitWithinDeadline(
+          submissionEvidence, nativeSubmit ? 12000 : 3500, "submission produced no positive evidence"
+        );
+      } catch (_) {
+        /* One fallback before the next full reacquire/rewrite cycle. React's
+         * form handler can accept requestSubmit even when an element click was
+         * swallowed by a transient overlay. Never invoke it after positive
+         * evidence: that would risk a duplicate prompt. */
+        if (!nativeSubmit && deadline.remainingMs() > 0 && submissionEvidence() == null) {
+          const form = target?.closest?.("form");
+          try {
+            if (form?.requestSubmit && send?.form === form) form.requestSubmit(send);
+            else if (form?.requestSubmit) form.requestSubmit();
+          } catch (_) { /* the next attempt will reacquire fresh controls */ }
+          try {
+            acceptedEvidence = await waitWithinDeadline(
+              submissionEvidence, 1500, "requestSubmit produced no positive evidence"
+            );
+          } catch (_) { /* full retry below */ }
+        }
+      }
     }
     releaseComposerWatch();
-    if (!accepted) {
-      throw new Error(
-        "ChatGPT did not accept the submitted prompt (composer still holds it): " + describeControls(target)
-      );
+    if (acceptedEvidence == null) {
+      const reason = deadline.remainingMs() <= 0
+        ? "ChatGPT did not accept the submitted prompt before the submission deadline expired: "
+        : "ChatGPT did not accept the submitted prompt after verified retries: ";
+      throw new Error(reason + describeControls(target));
     }
-    options?.onSubmitted?.();
+    options?.onSubmitted?.({attempts: submitAttempts, evidence: acceptedEvidence.kind});
 
     /* Anchor this job to the user turn the page just created.
      *
@@ -263,12 +363,15 @@
      * belongs after it. If a future UI stops exposing user turns, the bounded
      * wait falls back to the baseline logic below.
      */
-    let submittedUserTurnId = null;
-    try {
-      submittedUserTurnId = await waitFor(
-        () => newestSubmittedUserTurnId(baseline), 1500, "submitted user turn not visible yet"
-      );
-    } catch (_) { /* baseline fallback remains available */ }
+    let submittedUserTurnId =
+      acceptedEvidence?.kind === "user-turn" ? acceptedEvidence.userTurnId : null;
+    if (submittedUserTurnId == null) {
+      try {
+        submittedUserTurnId = await waitWithinDeadline(
+          () => newestSubmittedUserTurnId(baseline), 2000, "submitted user turn not visible yet"
+        );
+      } catch (_) { /* baseline fallback remains available */ }
+    }
 
     /* Give up on inactivity, not on elapsed time.
      *
@@ -281,13 +384,14 @@
      * The absolute cap remains only as a backstop against a turn that never
      * ends at all.
      */
-    const idleLimitMs = Math.max(15000, Number(options?.idleTimeoutMs ?? 90000));
+    const requestedIdleLimit = Number(options?.idleTimeoutMs ?? 90000);
+    const idleLimitMs = Number.isFinite(requestedIdleLimit) ? Math.max(1000, requestedIdleLimit) : 90000;
     // Counted so a stall can say whether the unthrottled clock was reaching us
     // at all. If a turn stalls with zero ticks, the clock is the fault; if it
     // stalls despite ticks, the fault is in what we do when we wake.
     let tickCount = 0;
     let wakeCount = 0;
-    const hardDeadline = Date.now() + timeoutMs;
+    const hardDeadline = deadline.deadlineAt;
     let lastActivityAt = Date.now();
     let lastNetworkActivityAt = null;
     let lastSeenText = null;
@@ -309,7 +413,7 @@
       };
     };
     let lastReported = null;
-    const gate = createCompletionGate({stabilityMs: 1200});
+    const gate = createCompletionGate({stabilityMs: options?.completionStabilityMs ?? 1200});
     const activity = createActivityWaiter();
     // A document that goes hidden stops being painted, and this site renders
     // its reply progressively, so the turn has to be able to say that happened.
@@ -343,10 +447,10 @@
       const turns = turnElements();
       const anchorIndex = submittedUserTurnId == null
         ? -1
-        : turns.findIndex(turn => turn.getAttribute("data-turn-id") === submittedUserTurnId);
+        : turns.findIndex(turn => turnId(turn) === submittedUserTurnId);
       const candidateTurns = anchorIndex >= 0 ? turns.slice(anchorIndex + 1) : turns;
       for (const turn of candidateTurns) {
-        const id = turn.getAttribute("data-turn-id");
+        const id = turnId(turn);
         if (!id) continue;
         const text = assistantText(id);
         if (!text) continue;
@@ -382,13 +486,34 @@
         release();
         return cancelled;
       }
+      const finishedAt = options?.replyFinishSignal?.();
+      const streamSaysDone = finishedAt?.site === "chatgpt"
+        && finishedAt.sawDone === true
+        && Number.isFinite(finishedAt.at)
+        && Date.now() - finishedAt.at >= (options?.streamFinishGraceMs ?? 1200);
+      if (boundId == null && streamSaysDone) {
+        // The page may never paint a new assistant node in a background tab.
+        // The matching conversation stream is turn-scoped by content.js and
+        // the runtime decoder will use its captured body as the response.
+        release();
+        return {
+          text: "",
+          responseIdentity: "chatgpt-stream",
+          conversationId: currentConversationId(),
+          diagnostics: {
+            submitAttempts, submitEvidence: acceptedEvidence?.kind ?? null,
+            ticksReceived: tickCount, loopIterations: wakeCount,
+            maxEvaluateMs, waiter: activity.stats(),
+            pageState: visibility.state, settledBy: "stream",
+          },
+        };
+      }
       if (boundId != null) {
         // A long conversation may retain a visible "Continue generating"
         // button on an older response. Searching the whole document and
         // clicking it before binding the new response traps this job in the
         // loop forever. Only continue the assistant turn created by this job.
-        const boundTurns = [...document.querySelectorAll(SELECTORS.turns)]
-          .filter(el => el.getAttribute("data-turn-id") === boundId);
+        const boundTurns = turnElements().filter(el => turnId(el) === boundId);
         const continueButton = boundTurns.length === 1
           ? findButtonByText(/continue generating/i, boundTurns[0])
           : null;
@@ -418,34 +543,22 @@
           lastActivityAt = Date.now();
           lastSeenText = text;
         }
-        const complete = text != null && looksLikeCompleteJson(text);
-        /* The network already said this reply was over.
-         *
-         * A hidden document stops being painted, so the page can sit frozen
-         * part-written while the response that carried the answer has long
-         * since ended -- measured repeatedly today, and the reason a turn in a
-         * window that lost focus waits out its whole deadline. The stream is
-         * the same fact from the one place that does not depend on rendering.
-         *
-         * A short grace period after it, because the page is usually a moment
-         * behind the network and its text is still preferred when it arrives.
-         * What is returned is whatever was read; the runtime decides between
-         * that and the decoded stream, and refuses the stream if it could not
-         * place all of it.
-         */
-        const finishedAt = options?.streamFinishedAt?.();
-        const streamSaysDone = finishedAt != null && Date.now() - finishedAt >= 1200;
-        const settled = gate.observe({text, active, complete})
-          ?? (streamSaysDone && text != null ? {text} : null);
+        // A response is eligible to settle because it exists, not because it
+        // happens to be JSON. Focused answers and local models may use Markdown.
+        const hasResponse = Boolean(text && text.trim());
+        // The matching reply stream can finish while the hidden page is frozen.
+        const pageSettled = gate.observe({text, active, hasResponse});
+        const settled = pageSettled ?? (streamSaysDone ? {text: text ?? ""} : null);
         if (settled) {
           maxEvaluateMs = Math.max(maxEvaluateMs, Date.now() - evaluateStartedAt);
           const diagnostics = {
+            submitAttempts, submitEvidence: acceptedEvidence?.kind ?? null,
             ticksReceived: tickCount, loopIterations: wakeCount,
             maxEvaluateMs, waiter: activity.stats(), completionCandidateAgeMs: gate.candidateAgeMs,
             pageState: visibility.state,
             // Which of the two said the turn was over, so a page that is never
             // painted shows up as the norm it is rather than as a mystery.
-            settledBy: gate.pending || complete ? "page" : "stream",
+            settledBy: pageSettled ? "page" : "stream",
           };
           release();
           return {
@@ -475,9 +588,7 @@
     throw new Error(`ChatGPT response stalled (${stallReason}); ` + JSON.stringify({
       boundId: boundId != null ? "bound" : "unbound",
       boundTurnStillPresent: boundId != null
-        ? document.querySelectorAll(SELECTORS.turns).length > 0 &&
-          [...document.querySelectorAll(SELECTORS.turns)]
-            .some(el => el.getAttribute("data-turn-id") === boundId)
+        ? turnElements().some(el => turnId(el) === boundId)
         : null,
       boundTextChars: boundText == null ? null : boundText.length,
       pageState: visibility.state,
@@ -488,6 +599,8 @@
       lastNetworkActivityAgeMs: lastNetworkActivityAt == null ? null : Date.now() - lastNetworkActivityAt,
       candidatePending: gate.pending,
       completionCandidateAgeMs: gate.candidateAgeMs,
+      submitAttempts,
+      submitEvidence: acceptedEvidence?.kind ?? null,
       ticksReceived: tickCount,
       loopIterations: wakeCount,
       maxEvaluateMs,

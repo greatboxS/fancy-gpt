@@ -13,3 +13,8 @@
 - Session, chat, request, and model turn are separate lifecycle concepts.
 - Session behavior is exposed through a repository port; MCP/CLI and filesystem persistence remain adapters.
 - Persistent requests default to a repo-scoped session, while explicit sessions provide isolation and multiple chats.
+- User-facing focused answers are text-first; strict structured output is reserved for machine-consumed control-plane stages.
+- Browser turn completion is transport/identity evidence plus stable response text, never JSON parseability.
+- Stream start/end signals are path-scoped to measured model reply endpoints; unrelated telemetry is not completion evidence.
+- Structured control-plane responses get one bounded repair by default; parsing and semantic validation share the same repair boundary, while every raw attempt remains inspectable.
+- A single absolute deadline covers composer discovery, prompt submission, and response capture; submission must not consume unbounded time before response timeout begins.

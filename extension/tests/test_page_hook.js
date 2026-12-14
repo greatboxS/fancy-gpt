@@ -86,6 +86,8 @@ async function main() {
     await context.window.fetch("https://chatgpt.com/backend-api/f/conversation", {method: "POST"});
     await new Promise(resolve => setTimeout(resolve, 20));
 
+    const started = posted.find(item => item.kind === "request-start" && item.transport === "fetch");
+    assert(started && started.path.includes("conversation"), "the reply request is observable before its first chunk");
     const captured = posted.find(item => item.kind === "events");
     assert(captured, "the events a turn depends on must reach the content script");
     assertEqual(captured.events, events, "forwarded unread, exactly as they arrived");
@@ -159,6 +161,8 @@ async function main() {
     request.send("f.req=...");
     request.finish(")]}'\n\n[[\"wrb.fr\",null,\"payload\"]]");
 
+    assert(posted.some(item => item.kind === "request-start" && item.transport === "xhr" && item.path.includes("StreamGenerate")),
+      "the matching XHR request start is observable before response chunks");
     const seen = posted.find(item => item.kind === "xhr");
     assert(seen, "its traffic must show up as something");
     assert(seen.path.includes("StreamGenerate"), "and be identifiable by endpoint");

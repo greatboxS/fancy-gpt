@@ -568,6 +568,17 @@ BROWSER_PROMPT_MAX_CHARS = int(os.getenv("FANCY_GPT_BROWSER_MAX_PROMPT_CHARS", "
 
 def _tool_protocol_block(turn: NormalizedTurn) -> str:
     """Render the versioned client-tool contract appended to every web turn."""
+    if not turn.tools:
+        # A text-only client does not need a machine envelope. JSON escaping
+        # in the web UI can otherwise turn an ordinary reply into a protocol
+        # failure. Keep the versioned suffix boundary for prompt budgeting.
+        return (
+            f"{TOOL_PROTOCOL_BEGIN}\n"
+            "Answer the conversation directly in natural text or Markdown. "
+            "Do not add a response envelope. Respect any exact output requested "
+            "by the user. No client tools are available.\n"
+            f"{TOOL_PROTOCOL_END}"
+        )
     tools = _web_tool_catalog(turn.tools)
     tools_json = _clip_web_text(json.dumps(tools, ensure_ascii=False), 12_000, label="tool catalog")
     final_contract = {"type": "message", "text": "final assistant text"}
@@ -1301,7 +1312,21 @@ class GatewayService:
                     provider.stop()
             try:
                 value = parse_json_object(raw.raw_text)
+                # Normal text-only requests may legitimately ask for a JSON
+                # object that is not a gateway envelope. Preserve it verbatim.
+                if not turn.tools and value.get("type") not in {"message", "tool_calls"}:
+                    value = {"type": "message", "text": raw.raw_text.strip()}
             except ValueError:
+                # A visibly broken machine envelope is not ordinary prose.
+                # Never report a truncated protocol payload as a completed
+                # answer, even when the browser claimed completion.
+                candidate = raw.raw_text.lstrip()
+                if candidate.startswith("<escape>"):
+                    candidate = candidate[len("<escape>"):].lstrip()
+                if candidate.startswith("```"):
+                    candidate = candidate.partition("\n")[2].lstrip()
+                if re.match(r'^\{\s*"type"\s*:\s*"(?:message|tool_calls)"', candidate):
+                    raise ValueError("gateway model returned an incomplete or invalid protocol envelope")
                 # Browser models occasionally ignore the envelope instruction
                 # and answer in plain text. Treating that as final prose is
                 # safe: only a validated JSON tool_calls envelope can cause a

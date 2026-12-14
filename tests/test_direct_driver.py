@@ -1,0 +1,143 @@
+import pytest
+
+from fancy_gpt.browser.direct_driver import DirectBrowserDriver, adapter_script, task_url
+from fancy_gpt.bridge.client import BrowserTurnCancelled
+from fancy_gpt.tunnels.manager import TunnelManager
+from fancy_gpt.tunnels.registry import TunnelRegistry
+
+
+class Page:
+    def __init__(self, result=None):
+        self.url = ""
+        self.closed = False
+        self.dispatches = []
+        self.cancelled = False
+        self.result = result or {"ok": True, "text": "Plain Markdown.", "responseIdentity": "bound"}
+        self.script = None
+
+    def add_init_script(self, *, script):
+        self.script = script
+
+    def goto(self, url, **kwargs):
+        self.url = url
+
+    def evaluate(self, expr, arg=None):
+        if ".run(" in expr:
+            self.dispatches.append(arg)
+        elif ".cancel(" in expr:
+            self.cancelled = True
+        elif ".poll(" in expr:
+            return {"result": self.result, "progress": "Plain Markdown."}
+        else:
+            raise AssertionError(expr)
+
+    def close(self):
+        self.closed = True
+
+    def is_closed(self):
+        return self.closed
+
+
+class Runtime:
+    def __init__(self, result=None):
+        self.pages = []
+        self.started = False
+        self.result = result
+
+    def start(self):
+        self.started = True
+
+    def stop(self):
+        self.started = False
+
+    def new_page(self):
+        p = Page(self.result)
+        self.pages.append(p)
+        return p
+
+
+def test_cdp_registered_and_factory_multisite():
+    spec = TunnelRegistry().get("chrome-cdp-local")
+    assert spec.runtime.value == "cdp"
+    assert not spec.capabilities.requires_extension
+    driver = TunnelManager().driver_factory.build(spec)
+    assert isinstance(driver, DirectBrowserDriver)
+
+
+@pytest.mark.parametrize("site, expected", [
+    ("chatgpt", "https://chatgpt.com/c/12345678"),
+    ("gemini", "https://gemini.google.com/app/12345678"),
+    ("glm", "https://chat.z.ai/c/12345678"),
+    ("grok", "https://grok.com/c/12345678"),
+    ("kimi", "https://www.kimi.com/chat/12345678"),
+])
+def test_site_routes_and_adapter(site, expected):
+    assert task_url(site, "persistent", "12345678") == expected
+    script = adapter_script(site)
+    assert "FancyGPTDirectTransport" in script
+    assert "window !== window.top" in script
+    assert "__FANCYGPT_ADAPTER_BUILD__" not in script
+    with pytest.raises(ValueError):
+        task_url(site, "persistent", "https://evil.example/")
+    with pytest.raises(ValueError):
+        task_url("unknown", "persistent")
+
+
+def test_turn_dispatch_once_response_binding_and_owned_tab_cleanup():
+    rt = Runtime()
+    d = DirectBrowserDriver(rt, endpoint="http://127.0.0.1:9222")
+    d.start()
+    turn = d.begin_turn(request_id="r", stage="focused", site="gemini")
+    page = rt.pages[0]
+    assert page.url == "https://gemini.google.com/app"
+    d.submit(turn, "hello")
+    with pytest.raises(RuntimeError):
+        d.submit(turn, "duplicate")
+    reply = d.wait_for_response(turn, timeout_s=5)
+    assert reply.turn_id == turn.turn_id
+    assert reply.text == "Plain Markdown."
+    assert reply.response_identity == "bound"
+    assert page.dispatches[0]["site"] == "gemini"
+    assert page.dispatches[0]["prompt"] == "hello"
+    assert len(page.dispatches) == 1
+    with pytest.raises(RuntimeError):
+        d.wait_for_response(turn, timeout_s=5)
+    d.stop()
+    assert page.closed and not rt.started
+
+
+def test_cancellation_fenced_before_send():
+    rt = Runtime()
+    d = DirectBrowserDriver(rt, endpoint="local")
+    d.start()
+    turn = d.begin_turn(request_id="r", stage="focused", site="glm", generation_epoch=7)
+    d.submit(turn, "hello")
+    assert not d.cancel_turn(turn.turn_id, generation_epoch=6)
+    assert d.cancel_turn(turn.turn_id, generation_epoch=7)
+    with pytest.raises(BrowserTurnCancelled):
+        d.wait_for_response(turn, timeout_s=5)
+    assert not rt.pages[0].dispatches
+    d.stop()
+
+
+def test_empty_response_is_not_success():
+    rt = Runtime({"ok": True, "text": ""})
+    d = DirectBrowserDriver(rt, endpoint="local")
+    d.start()
+    turn = d.begin_turn(request_id="r", stage="focused")
+    d.submit(turn, "hello")
+    with pytest.raises(RuntimeError, match="no trustworthy response"):
+        d.wait_for_response(turn, timeout_s=5)
+    d.stop()
+
+
+def test_redirect_prevents_prompt_submission():
+    rt = Runtime()
+    d = DirectBrowserDriver(rt, endpoint="local")
+    d.start()
+    turn = d.begin_turn(request_id="r", stage="focused", site="gemini")
+    rt.pages[0].url = "https://accounts.google.com/"
+    with pytest.raises(RuntimeError, match="authentication manually"):
+        d.submit(turn, "hello")
+    assert not rt.pages[0].dispatches
+    d.stop()

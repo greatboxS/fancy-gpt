@@ -298,6 +298,23 @@ def test_the_stream_takes_over_when_the_page_froze() -> None:
     assert parse_json_object(recovered)["answer"].startswith("A hash collision occurs")
 
 
+def test_a_trustworthy_chatgpt_stream_is_used_when_the_dom_never_painted() -> None:
+    from fancy_gpt.providers.web_automation import _best_reading
+
+    captures = {
+        "streams": [{
+            "path": "/backend-api/<id>/conversation",
+            "events": finished({
+                "p": "/message/content/parts/0",
+                "o": "append",
+                "v": "stream answer",
+            }),
+        }]
+    }
+    chosen = _best_reading("chatgpt", _Reply("", captures))
+    assert chosen == "stream answer"
+
+
 def test_an_unsure_decoder_changes_nothing() -> None:
     # Refusing costs a turn read from the page exactly as before; guessing
     # would cost an answer that is quietly wrong.
@@ -306,3 +323,18 @@ def test_an_unsure_decoder_changes_nothing() -> None:
     frozen = '{"request_id": "x", "ans'
     assert _best_reading("gemini", _Reply(frozen, _captures(")]}'\n\ngarbage\n"))) == frozen
     assert _best_reading("grok", _Reply(frozen, _captures(GEMINI_BODY))) == frozen
+
+def test_done_sentinel_does_not_make_an_in_progress_message_trustworthy():
+    from fancy_gpt.providers.web_automation import _best_reading
+
+    capture = events(OPENING,
+        {"p": "/message/content/parts/0", "o": "append",
+         "v": '<escape>{"type":"message","text":"partial'},
+        "[DONE]",
+    )
+    decoded = decode_chatgpt_stream(capture)
+    assert decoded.saw_done and decoded.status == "in_progress"
+    assert not decoded.end_turn and not decoded.trustworthy
+    page = '{"type":"message","text":"complete"}'
+    diagnostics = {"streams": [{"path": "/backend-api/f/conversation", "events": capture}]}
+    assert _best_reading("chatgpt", _Reply(page, diagnostics)) == page

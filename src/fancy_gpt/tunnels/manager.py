@@ -147,6 +147,12 @@ class TunnelManager:
                 )
 
             if spec.runtime.value == "cdp":
+                if importlib.util.find_spec("playwright") is None:
+                    return TunnelHealth(
+                        tunnel_id=spec.id, state=TunnelHealthState.UNAVAILABLE,
+                        detail="Playwright Python package is not installed for CDP",
+                        layers=layers,
+                    )
                 endpoint = self._endpoint(spec)
                 assert endpoint is not None
                 url = endpoint.rstrip("/") + "/json/version"

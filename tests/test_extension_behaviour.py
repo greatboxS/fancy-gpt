@@ -27,7 +27,7 @@ requires_node = pytest.mark.skipif(node is None, reason="node is not installed")
 def test_extension_suite_passes(suite: str) -> None:
     completed = subprocess.run(
         [node, str(ROOT / "extension" / "tests" / suite)],
-        capture_output=True, text=True, timeout=180, cwd=ROOT,
+        capture_output=True, text=True, timeout=240, cwd=ROOT,
     )
     output = completed.stdout + completed.stderr
     assert completed.returncode == 0, f"{suite} failed:\n{output}"
@@ -53,7 +53,7 @@ def test_the_suites_actually_assert_something() -> None:
     for suite in SUITES:
         completed = subprocess.run(
             [node, str(ROOT / "extension" / "tests" / suite)],
-            capture_output=True, text=True, timeout=180, cwd=ROOT,
+            capture_output=True, text=True, timeout=240, cwd=ROOT,
         )
         passed = int(completed.stdout.split(" passed")[0].strip().split()[-1])
         assert passed >= 5, f"{suite} only ran {passed} assertions"

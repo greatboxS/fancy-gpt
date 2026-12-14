@@ -31,6 +31,19 @@ class _Manager:
         return self._provider
 
 
+def test_execution_store_preserves_each_raw_response_attempt(tmp_path: Path) -> None:
+    from fancy_gpt.execution import ExecutionStore
+
+    store = ExecutionStore(tmp_path)
+    first = store.save_raw_response("exec-attempts", "malformed first response", attempt=0)
+    second = store.save_raw_response("exec-attempts", "accepted second response", attempt=1)
+
+    assert first.read_text(encoding="utf-8") == "malformed first response"
+    assert second.read_text(encoding="utf-8") == "accepted second response"
+    assert store.raw_response("exec-attempts") == "accepted second response"
+    assert first != second
+
+
 def test_execution_records_failure_before_request_engine_runs(tmp_path: Path) -> None:
     coordinator = ExecutionCoordinator(tmp_path, manager=_Manager(fail_select=True))
     request = RawRequest(mode=RequestMode.REVIEW, objective="Review current code")
@@ -60,7 +73,9 @@ def test_execution_tracks_full_review_phases(tmp_path: Path) -> None:
             "findings":[],"options":[],"hypotheses":[],"deliverables":[],"recommendation":"none","assumptions_challenged":[],"unknowns":[],
             "validation_plan":[{"step":"verify","expected_evidence":"result","pass_condition":"passes"}],"research_trace":[],"evidence_coverage":[],"sources":[],"confidence":0.9
         })
-    provider = ChatGPTWebAutomationProvider(FakeBrowserDriver([json.dumps(planner), final]))
+    provider = ChatGPTWebAutomationProvider(
+        FakeBrowserDriver(['{"intent":', json.dumps(planner), '{"request_id":', final])
+    )
     coordinator = ExecutionCoordinator(tmp_path, manager=_Manager(provider=provider))
     request = RawRequest(mode=RequestMode.REVIEW, objective="Review current code")
     report = coordinator.run_review(request, skill_name="technical-review")
@@ -69,6 +84,13 @@ def test_execution_tracks_full_review_phases(tmp_path: Path) -> None:
     assert statuses[0].phase == ExecutionPhase.COMPLETE
     assert statuses[0].tunnel_id == "fake"
     assert statuses[0].request_id == report.request_id
+    request_status = coordinator.engine.status(report.request_id)
+    assert request_status.planner_response_file.endswith("planner-response-accepted.json")
+    assert request_status.final_response_file.endswith("final-response-accepted.json")
+    assert Path(request_status.planner_response_file).is_file()
+    assert Path(request_status.final_response_file).is_file()
+    assert (Path(request_status.planner_response_file).parent / "planner-response-reask-1.json").is_file()
+    assert (Path(request_status.final_response_file).parent / "final-response-reask-1.json").is_file()
 
 
 def test_execution_tracks_focused_answer(tmp_path: Path) -> None:
@@ -130,11 +152,16 @@ def test_execution_tracks_team_assignment(tmp_path: Path) -> None:
             },
         })
 
-    provider = ChatGPTWebAutomationProvider(FakeBrowserDriver([response]))
+    provider = ChatGPTWebAutomationProvider(FakeBrowserDriver(['{"request_id":', response]))
     coordinator = ExecutionCoordinator(tmp_path, manager=_Manager(provider=provider))
     outcome = coordinator.run_agent(assignment)
     status = coordinator.store.list_recent()[0]
     assert outcome.summary == "Fact resolved."
+    first_attempt = coordinator.store.root / f"{status.execution_id}.response.attempt-0.txt"
+    second_attempt = coordinator.store.root / f"{status.execution_id}.response.attempt-1.txt"
+    assert first_attempt.read_text(encoding="utf-8") == '{"request_id":'
+    assert '"summary": "Fact resolved."' in second_attempt.read_text(encoding="utf-8")
+    assert coordinator.store.raw_response(status.execution_id) == second_attempt.read_text(encoding="utf-8")
     assert status.kind == "team"
     assert status.project_id == project.project_id
     assert status.session_id == assignment.session.session_id

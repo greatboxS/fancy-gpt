@@ -182,6 +182,7 @@
       const shape = shapeOfPath(url);
       // Only what could plausibly carry a reply: a POST that streams back.
       if (method === "POST") {
+        report({kind: "request-start", transport: "fetch", path: shape});
         result.then(response => {
           const type = response.headers.get("content-type") || "";
           // Anything with a body is described. Restricting this to the two
@@ -223,7 +224,9 @@
         const watched = this.__fancyGpt;
         if (watched && watched.method === "POST") {
           const startedAt = Date.now();
-          const reportActivity = activityReporter("xhr", shapeOfPath(watched.url));
+          const path = shapeOfPath(watched.url);
+          report({kind: "request-start", transport: "xhr", path});
+          const reportActivity = activityReporter("xhr", path);
           /* Whether the body arrives in pieces or all at once.
            *
            * A total size cannot tell those apart, and the difference decides

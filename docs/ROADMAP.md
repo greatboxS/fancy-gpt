@@ -41,6 +41,91 @@ Grok and Copilot become release-supported only when they satisfy the per-site
 definition of done in `SITE_INTEGRATION_HANDOFF.md`; until then discovery must
 report their actual layer readiness rather than a blanket supported flag.
 
+### Response reliability and natural-output contract
+
+Status: **implemented — offline gates pass; live browser smoke pending**
+
+Objective: preserve every usable model reply and separate transport completion from
+content parsing. A valid natural-language answer must not be treated as a timeout
+or discarded because a caller expected JSON.
+
+Locked design:
+
+1. **Transport completion is format-agnostic.** Bind the assistant response to the
+   submitted turn, then settle on non-empty response text that remains stable while
+   visible generation/activity signals are inactive. JSON validity is never a
+   completion signal. A tool/reasoning phase or new text resets the quiet window.
+   Network activity/end signals are accepted only for measured reply endpoints
+   (ChatGPT conversation and Gemini StreamGenerate), not unrelated telemetry.
+   One absolute deadline covers composer discovery, submission, and response
+   capture; an inactivity deadline remains separate for stalled generation.
+2. **Focused answers are text-first.** The one-pass `ask_focused` path asks for a
+   direct Markdown/plain-text answer. It returns the exact raw answer; structured
+   metadata is optional and cannot invalidate the answer. Request identity and
+   conversation binding are assigned by the runtime, not copied from model output.
+3. **Machine-consumed control-plane stages remain structured.** Planner manifests,
+   final evidence reports, and team-agent outcomes keep strict schemas because
+   they drive routing, evidence accounting, or code changes. The parser may accept
+   one unambiguous JSON object inside prose or a code fence, but rejects multiple,
+   truncated, or ambiguous objects.
+4. **Repair is bounded and evidence-preserving.** Structured parse/schema/semantic
+   failures may trigger one targeted repair attempt by default. Every raw attempt
+   is persisted. A transport timeout is not retried as a format error, and a
+   parser failure is never reported as a model timeout.
+5. **No silent degradation.** If structured output remains invalid, the request
+   remains a validation failure with the raw response available through request
+   inspection. No heuristic edits to model values and no weakening of identity,
+   evidence, scope, or code-change gates.
+
+Implementation sequence:
+
+- **R0 — Baseline and plan lock:** preserve the pre-existing ChatGPT submit patch,
+  record baseline tests and source ownership, and lock this contract.
+- **R1 — Browser completion:** make ChatGPT/Gemini completion independent of JSON
+  syntax; keep GLM/Grok/Kimi on the shared generic adapter and test its activity
+  and thinking filters. Preserve turn identity, tool-phase protection, and bundle
+  parity.
+- **R2 — Focused output:** remove the JSON-only contract and avoid repair turns for
+  plain text; retain backward compatibility for a valid legacy structured answer.
+- **R3 — Structured parser:** accept exact/fenced/single embedded JSON, integrate
+  schema and semantic validation into the bounded repair boundary, and preserve
+  each attempt.
+- **R4 — Qualification:** run targeted and full offline suites, extension build
+  parity, inspect final diff and failure paths. Live browser/account smoke remains
+  a separate operator-controlled gate.
+
+Acceptance criteria:
+
+- ChatGPT, Gemini, and generic-site adapters can return stable Markdown/plain text
+  without waiting for JSON syntax.
+- A partial prefix, visible generation state, tool-phase activity, or changing
+  response cannot settle the turn.
+- An ambiguous response identity still fails closed rather than returning another
+  turn's content.
+- `ask_focused` returns non-empty plain text/Markdown unchanged in one model turn;
+  a malformed or absent optional metadata block does not discard that answer.
+- Valid legacy JSON focused responses still produce the corresponding answer and
+  metadata.
+- Structured stages accept a single unambiguous embedded/fenced object, reject
+  ambiguous/multiple/truncated objects, and get at most one default repair turn.
+- Parse and semantic failures preserve raw attempts and are classified separately
+  from provider/browser timeouts.
+- `python scripts/build_extension.py --check`, targeted tests, and the full offline
+  suite pass. Live browser compatibility is not claimed without live evidence.
+
+Verification record for `feat/response-reliability-20261213`:
+- Full offline Python suite: **530 passed**.
+- Post-final-parser targeted regression: **151 passed**.
+- All `extension/tests/test_*.js` suites passed, including adapter, page-hook,
+  content-bridge, deadline, and site-kit tests.
+- Extension bundle parity check, Python compileall, and `git diff --check`: PASS.
+- Live authenticated browser smoke was not run; no provider account or deployment
+  was changed in this work.
+
+Non-goals: replacing web providers with a model API, rewriting the gateway or
+two-pass review architecture, removing structured schemas from machine-consumed
+stages, relaxing code-change/evidence/security checks, merging, or deploying.
+
 ## Phase 2: Gateway core and context ledger
 
 Status: **implemented (hardening continues)**
@@ -223,3 +308,13 @@ Still requiring live evidence before the parallel-runtime gate is closed:
 - browser-visible throughput, latency, visibility, and leaked-surface evidence;
 - measured Grok and Copilot adapters/decoders and their provider-specific live
   correlation fixtures.
+
+### Local authenticated Chrome / CDP (extension-free)
+
+- Reuse packaged site adapters, page-hook capture and decoding on leased
+  Playwright CDP pages. Native ChatGPT fill and a strict re-resolving Send
+  locator avoid detached-element failures; DIL message roots are supported
+  alongside legacy turn roots. No ambiguous native submit retry.
+- \`chrome-cdp-local\` is the local direct tunnel. Authentication is manual;
+  browser lifecycle supervision, per-user CDP isolation, long multi-turn
+  soak and all-site live qualification remain separate acceptance gates.

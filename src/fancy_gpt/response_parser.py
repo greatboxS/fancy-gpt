@@ -17,29 +17,101 @@ def _strip_code_fence(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def _next_unquoted_object(text: str, start: int) -> int | None:
+    """Find the next object opener outside strings and top-level arrays."""
+    in_string = False
+    escaped = False
+    array_depth = 0
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "[":
+            array_depth += 1
+        elif char == "]" and array_depth:
+            array_depth -= 1
+        elif char == "{" and array_depth == 0:
+            return index
+    return None
+
+
+def _balanced_object_end(text: str, start: int) -> int | None:
+    """Return the end of one brace-balanced object, respecting JSON strings."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+            if depth < 0:
+                return None
+    return None
+
+
+def _parse_one_embedded_object(text: str) -> dict[str, Any]:
+    """Extract one unambiguous JSON object from surrounding prose."""
+    decoder = json.JSONDecoder(strict=False)
+    candidates: list[dict[str, Any]] = []
+    cursor = 0
+    while (start := _next_unquoted_object(text, cursor)) is not None:
+        balanced_end = _balanced_object_end(text, start)
+        if balanced_end is None:
+            raise ValueError("model response contains a truncated JSON object")
+        try:
+            value, parsed_end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            # Balanced placeholders in prose are not response objects.
+            cursor = balanced_end
+            continue
+        if not isinstance(value, dict):
+            cursor = max(balanced_end, parsed_end)
+            continue
+        candidates.append(value)
+        if len(candidates) > 1:
+            raise ValueError("model response contains multiple JSON objects")
+        cursor = max(balanced_end, parsed_end)
+    if len(candidates) != 1:
+        raise ValueError("model response must contain one unambiguous JSON object")
+    return candidates[0]
+
+
 def parse_json_object(raw_text: str) -> dict[str, Any]:
-    """Parse exactly one JSON object and reject prose/fences/arrays.
+    """Parse one JSON object, optionally wrapped by prose or a code fence.
 
-    The final model is explicitly instructed to return raw JSON, but some web
-    UIs wrap the reply in a ``` code fence; that wrapper is stripped before
-    parsing. The browser DOM scrape can also carry a literal newline inside a
-    string value (e.g. a long URL that the ChatGPT UI line-wraps, preserved
-    verbatim by `innerText`), which strict JSON rejects as an invalid control
-    character even though the document is otherwise well-formed; a second,
-    lenient parse pass (`strict=False`, which only affects control-character
-    handling inside strings) recovers that case. Anything else (prose,
-    multiple values, truncated output) still fails closed, since accepting a
-    heuristic substring would make response binding/validation ambiguous.
+    Exact JSON is preferred. If the page/model adds a short introduction or
+    trailing explanation, one unambiguous object may still be extracted.
+    Multiple objects, truncated outer objects, arrays, and ambiguous content
+    fail closed. Literal newlines captured inside string values are tolerated
+    because browser DOM text can preserve visual wrapping verbatim.
     """
-
     text = _strip_code_fence(raw_text)
     try:
-        value = json.loads(text)
+        value = json.loads(text, strict=False)
     except json.JSONDecodeError:
-        try:
-            value = json.loads(text, strict=False)
-        except json.JSONDecodeError as exc:
-            raise ValueError("model response must be exactly one valid JSON value") from exc
+        return _parse_one_embedded_object(text)
     if not isinstance(value, dict):
         raise ValueError("model response must be one JSON object")
     return value

@@ -1,4 +1,19 @@
 tunnels:
+  - id: chrome-cdp-local
+    description: Local authenticated Google Chrome, directly controlled over CDP.
+    runtime: cdp
+    transport: cdp
+    scope: local
+    browser: chrome
+    priority: 5
+    endpoint: http://127.0.0.1:9222
+    tags: [local, chrome, existing-session, direct]
+    capabilities:
+      automatic: true
+      existing_session: true
+      persistent_session: true
+      browser_families: [chrome]
+
   - id: chromium-local
     description: Local persistent Chromium controlled directly by Playwright.
     runtime: playwright

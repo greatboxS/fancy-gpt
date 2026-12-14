@@ -1,9 +1,10 @@
 # Tunnel setup guide
 
-FancyGPT exposes exactly three browser routes:
+FancyGPT supports local direct Chrome CDP and extension browser routes:
 
 | Tunnel | Browser |
 |---|---|
+| \`chrome-cdp-local\` | Google Chrome via Playwright CDP (local) |
 | `chrome-remote` | Chrome |
 | `edge-remote` | Edge |
 | `firefox-remote` | Firefox |
@@ -55,3 +56,36 @@ fancy-gpt extension native-manifest --browser edge --extension-id <id>
 
 Native Messaging is another transport for the same `edge-remote` browser route;
 it does not create a second tunnel ID.
+
+## Local authenticated Chrome (no extension)
+
+Run Chrome as the same non-root OS user as FancyGPT. Use a dedicated profile,
+not the regular default profile; authenticate manually in that profile before
+enabling debugging. Close the profile before starting it again:
+
+\`\`\`bash
+mkdir -p -m 700 "$HOME/.local/share/fancy-gpt/chrome-profile"
+google-chrome --user-data-dir="$HOME/.local/share/fancy-gpt/chrome-profile"
+# After manual sign-in and closing the Chrome window:
+google-chrome --user-data-dir="$HOME/.local/share/fancy-gpt/chrome-profile" --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1
+\`\`\`
+
+Install the optional Playwright Python dependency. No browser download is
+required for CDP. Verify and use the explicit tunnel:
+
+\`\`\`bash
+fancy-gpt tunnels explain chrome-cdp-local
+fancy-gpt ask "Reply with a short sentence." --tunnel chrome-cdp-local --site chatgpt
+\`\`\`
+
+When available this local tunnel has higher auto-selection priority than
+extension routes. Disable it with \`FANCY_GPT_DISABLED_TUNNELS=chrome-cdp-local\`
+if rollback is necessary. Site health and live turns are distinct: a reachable
+CDP endpoint does not prove authentication or reply completion. The driver
+injects the existing site adapters into a task-owned tab, reuses the same stream
+decoder, and closes only its own tabs. Chrome must already be running; it is
+not yet supervised by FancyGPT. Never expose CDP to a LAN or the internet.
+Loopback does not isolate other users on a shared host; arrange OS-level access
+isolation before unattended operation with sensitive profiles. Do not automate
+login or bypass access challenges. Restarting a browser session may require
+manual reauthentication.

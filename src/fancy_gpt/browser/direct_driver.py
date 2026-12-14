@@ -1,0 +1,353 @@
+from __future__ import annotations
+
+import re
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from importlib.resources import files
+from typing import Any
+from urllib.parse import urlsplit
+
+from fancy_gpt.browser.base import BrowserResponse, BrowserTurn
+from fancy_gpt.bridge.client import BrowserTurnCancelled
+from fancy_gpt.extension_utils import adapter_build_id
+from fancy_gpt.stream_decoding import decode_stream
+from fancy_gpt.web.runtime.browser_page import PageRuntime
+from fancy_gpt.web.sites import SiteRegistry
+
+# The same adapter/dispatcher/stream observer that the extension uses. Only
+# the transport and tab ownership change. No credentials or private API calls.
+_ASSETS = (
+    "page_hook.js", "site_kit.js", "site_chatgpt.js", "site_gemini.js",
+    "site_extra.js", "site_grok.js", "site_kimi.js", "site_glm.js", "content.js",
+)
+_ROUTES = {
+    "chatgpt": ("https://chatgpt.com/?temporary-chat=true", "https://chatgpt.com/?temporary-chat=false", "https://chatgpt.com/c/"),
+    "gemini": ("https://gemini.google.com/app", "https://gemini.google.com/app", "https://gemini.google.com/app/"),
+    "grok": ("https://grok.com/", "https://grok.com/", "https://grok.com/c/"),
+    "kimi": ("https://www.kimi.com/", "https://www.kimi.com/", "https://www.kimi.com/chat/"),
+    "glm": ("https://chat.z.ai/", "https://chat.z.ai/", "https://chat.z.ai/c/"),
+}
+_ID = re.compile(r"[a-zA-Z0-9-]{8,64}\Z")
+
+# No extension API is installed or emulated globally. This tiny transport
+# implements only the dispatcher contract and has no access to host privileges.
+# Python drives the tick (not a throttled page timer) and owns cancellation.
+_SHIM = """
+const state = {result: null, progress: null, handler: null, tick: null, jobId: null, click: null, submitted: false};
+globalThis.FancyGPTDirectTransport = {
+submitControl(element) {
+  return new Promise((resolve, reject) => {
+    if (state.click) { reject(new Error("native submit already pending")); return; }
+    state.click = {kind: "click", element, resolve, reject};
+  });
+},
+fillComposer(element, _prompt) {
+  return new Promise((resolve, reject) => {
+    if (state.click) { reject(new Error("native input already pending")); return; }
+    state.click = {kind: "fill", element, resolve, reject};
+  });
+},
+runtime: {
+  onMessage: {addListener(fn) { state.handler = fn; }},
+  sendMessage(message) {
+    if (message.jobId === state.jobId && message.type === "fancy_progress") {
+      state.progress = String(message.text ?? "");
+    }
+    if (message.jobId === state.jobId && message.type === "fancy_turn_submitted") state.submitted = true;
+    return Promise.resolve();
+  },
+  connect() { return {
+    onMessage: {addListener(fn) { state.tick = fn; }},
+    disconnect() { state.tick = null; },
+  }; },
+}};
+globalThis.FancyGPTDirect = {
+  run(message) {
+    if (state.jobId !== null) throw new Error("direct page already owns a job");
+    state.jobId = message.jobId;
+    state.handler(message, {}, value => { state.result = value; });
+  },
+  poll() {
+    if (state.tick) state.tick();
+    return {result: state.result, progress: state.progress, clickPending: !!state.click, actionKind: state.click?.kind ?? null, submitted: state.submitted};
+  },
+  clickTarget() { return state.click?.element ?? null; },
+  clickDone(error) {
+    if (!state.click) return;
+    const pending = state.click;
+    state.click = null;
+    if (error) pending.reject(new Error(error)); else pending.resolve();
+  },
+  cancel() {
+    if (state.click) this.clickDone("native submit cancelled");
+    if (state.jobId && state.handler) {
+      state.handler({type: "fancy_cancel_turn", jobId: state.jobId}, {}, () => {});
+    }
+  },
+};
+"""
+
+
+def task_url(site: str, mode: str, conversation_id: str | None = None) -> str:
+    if site not in _ROUTES:
+        raise ValueError(f"unsupported direct browser site: {site}")
+    if mode not in {"temporary", "persistent"}:
+        raise ValueError(f"unsupported conversation mode: {mode}")
+    fresh, persistent, continuation = _ROUTES[site]
+    if conversation_id:
+        if not _ID.fullmatch(conversation_id):
+            raise ValueError("invalid conversation identity for direct browser")
+        return continuation + conversation_id
+    return persistent if mode == "persistent" else fresh
+
+
+def adapter_script(site: str) -> str:
+    import json
+
+    hosts = SiteRegistry().get(site).hosts
+    root = files("fancy_gpt").joinpath("extension_assets/chromium")
+    sources = []
+    for name in _ASSETS:
+        source = root.joinpath(name).read_text(encoding="utf-8")
+        if name == "site_kit.js":
+            source = source.replace("__FANCYGPT_ADAPTER_BUILD__", adapter_build_id())
+        sources.append(source)
+    # Init only on the leased top-level site, never on OAuth/payment/other origins.
+    return (
+        "(() => { if (window !== window.top || location.protocol !== 'https:' || "
+        f"!{json.dumps(list(hosts))}.includes(location.hostname)) return;\n"
+        "if (globalThis.FancyGPTDirect) return;\n" + _SHIM + "\n"
+        + "\n;\n".join(sources) + "\n})();"
+    )
+
+
+@dataclass
+class _Lease:
+    page: Any
+    turn: BrowserTurn
+    started_at: float
+    submitted: bool = False
+    prompt: str | None = None
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    reason: str = "cancelled"
+    progress: str | None = None
+    accepted: bool = False
+
+
+class DirectBrowserDriver:
+    """Drive a pre-authenticated Chrome via the site-neutral page runtime.
+
+    Each turn owns a new tab, not the user's open tabs. All Playwright calls
+    remain on the caller thread; cancellation/progress cross threads only as
+    in-memory state. Stopping detaches from Chrome, never closes the profile.
+    """
+
+    name = "direct-cdp-web"
+
+    def __init__(self, runtime: PageRuntime, *, endpoint: str, max_concurrent_turns: int = 5) -> None:
+        self.runtime = runtime
+        self.endpoint = endpoint
+        self.max_concurrent_turns = max_concurrent_turns
+        self._leases: dict[str, _Lease] = {}
+        self._started = False
+
+    def start(self) -> None:
+        if not self._started:
+            self.runtime.start()
+            self._started = True
+
+    def stop(self) -> None:
+        try:
+            for lease in list(self._leases.values()):
+                self.close_turn(lease.turn)
+        finally:
+            if self._started:
+                self._started = False
+                self.runtime.stop()
+
+    def health_check(self) -> None:
+        if not self._started:
+            raise RuntimeError("direct browser runtime is not started")
+
+    @staticmethod
+    def _assert_site(page: Any, site: str) -> None:
+        url = urlsplit(page.url)
+        if url.scheme != "https" or not SiteRegistry().get(site).accepts_host(url.hostname or ""):
+            raise RuntimeError(f"{site} redirected outside its site; complete authentication manually")
+
+    def _open(self, site: str, url: str, *, timeout_ms: float = 30000) -> Any:
+        self.health_check()
+        page = self.runtime.new_page()
+        try:
+            page.add_init_script(script=adapter_script(site))
+            page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            self._assert_site(page, site)
+            return page
+        except BaseException:
+            page.close()
+            raise
+
+    def site_health(self, site: str, *, timeout_s: float = 20.0) -> dict:
+        deadline = time.monotonic() + timeout_s
+        page = self._open(site, task_url(site, "persistent"), timeout_ms=min(30000, timeout_s * 1000))
+        try:
+            page.wait_for_function("() => !!globalThis.FancyGPTDirect", timeout=max(1, (deadline-time.monotonic())*1000))
+            # ChatGPT/Gemini health checks are instantaneous; allow hydration
+            # before concluding the composer is missing.
+            while time.monotonic() < deadline:
+                self._assert_site(page, site)
+                payload = page.evaluate(
+                    """async site => await globalThis.FancyGPTSites[site].healthCheck()""", site
+                )
+                if payload.get("ok"):
+                    return payload
+                time.sleep(0.3)
+            raise RuntimeError(f"{site} composer unavailable; sign in manually in Chrome")
+        finally:
+            page.close()
+
+    def begin_turn(self, *, request_id: str, stage: str, conversation_id: str | None = None,
+                   conversation_mode: str = "temporary", site: str | None = None,
+                   generation_epoch: int = 0) -> BrowserTurn:
+        if len(self._leases) >= self.max_concurrent_turns:
+            raise RuntimeError("direct browser capacity reached")
+        site = site or "chatgpt"
+        started_at = time.monotonic()
+        page = self._open(site, task_url(site, conversation_mode, conversation_id))
+        turn = BrowserTurn(
+            turn_id=f"direct-{uuid.uuid4().hex}", request_id=request_id, stage=stage,
+            conversation_id=conversation_id, conversation_mode=conversation_mode,
+            site=site, generation_epoch=generation_epoch,
+        )
+        self._leases[turn.turn_id] = _Lease(page, turn, started_at)
+        return turn
+
+    def submit(self, turn: BrowserTurn, prompt: str) -> None:
+        lease = self._leases[turn.turn_id]
+        if lease.submitted:
+            raise RuntimeError("direct browser turn already submitted")
+        if lease.cancelled.is_set():
+            raise BrowserTurnCancelled(reason=lease.reason)
+        self._assert_site(lease.page, turn.site or "chatgpt")
+        # Store the prompt until the caller supplies its actual turn timeout.
+        # A single dispatch below is the only possible submission.
+        lease.prompt = prompt
+        lease.submitted = True
+
+    def wait_for_response(self, turn: BrowserTurn, *, timeout_s: float) -> BrowserResponse:
+        lease = self._leases[turn.turn_id]
+        if not lease.submitted or lease.prompt is None:
+            raise RuntimeError("direct browser turn not submitted or already dispatched")
+        deadline = lease.started_at + timeout_s
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("direct browser turn deadline expired before submission")
+        if lease.cancelled.is_set():
+            raise BrowserTurnCancelled(reason=lease.reason)
+        prompt = lease.prompt
+        lease.prompt = None
+        self._assert_site(lease.page, turn.site or "chatgpt")
+        lease.page.evaluate("message => globalThis.FancyGPTDirect.run(message)", {
+            "type": "fancy_execute_turn", "jobId": turn.turn_id, "site": turn.site,
+            "prompt": prompt, "timeoutMs": max(1, int(remaining * 1000)),
+            "continuing": bool(turn.conversation_id),
+            "temporary": turn.conversation_mode == "temporary" and not turn.conversation_id,
+            "generationEpoch": turn.generation_epoch,
+        })
+        cancel_sent = False
+        # Allow a bounded cleanup grace period only for cancellation, not for
+        # ordinary turns. A cancelled generation must never look successful.
+        while time.monotonic() < deadline:
+            self._assert_site(lease.page, turn.site or "chatgpt")
+            if lease.cancelled.is_set() and not cancel_sent:
+                lease.page.evaluate("() => globalThis.FancyGPTDirect.cancel()")
+                cancel_sent = True
+                deadline = min(deadline, time.monotonic() + 5)
+            snapshot = lease.page.evaluate("() => globalThis.FancyGPTDirect.poll()")
+            lease.progress = snapshot.get("progress")
+            lease.accepted = bool(snapshot.get("submitted"))
+            if snapshot.get("clickPending") and not cancel_sent:
+                # Use the exact element selected by the existing adapter, not
+                # an independent selector. Keep all Playwright calls on this
+                # thread. No force click and no automatic retry on uncertainty.
+                error = None
+                handle = lease.page.evaluate_handle("() => globalThis.FancyGPTDirect.clickTarget()")
+                try:
+                    element = handle.as_element()
+                    if element is None:
+                        raise RuntimeError("native submit target disappeared")
+                    action_timeout = max(1, min(8000, (deadline-time.monotonic())*1000))
+                    if snapshot.get("actionKind") == "fill":
+                        element.fill(prompt, timeout=action_timeout)
+                    elif snapshot.get("actionKind") == "click":
+                        # React can replace Send between discovery and click.
+                        # A strict locator re-resolves during actionability
+                        # checks, without issuing a second click.
+                        if turn.site == "chatgpt":
+                            target = lease.page.locator(
+                                'button[data-testid="send-button"]:visible, button[aria-label="Send"]:visible'
+                            )
+                            target.click(timeout=action_timeout)
+                        else:
+                            element.click(timeout=action_timeout)
+                    else:
+                        raise RuntimeError("unknown direct input action")
+                except Exception as exc:
+                    error = f"native {snapshot.get('actionKind')} failed: {str(exc).splitlines()[0][:180]}"
+                finally:
+                    handle.dispose()
+                lease.page.evaluate("error => globalThis.FancyGPTDirect.clickDone(error)", error)
+            result = snapshot.get("result")
+            if result is not None:
+                if result.get("cancelled") or lease.cancelled.is_set():
+                    raise BrowserTurnCancelled(
+                        reason=lease.reason, partial_text=str(result.get("text") or ""),
+                        stopped_generation=bool(result.get("stoppedGeneration")),
+                        conversation_id=result.get("conversationId"),
+                    )
+                if not result.get("ok"):
+                    raise RuntimeError(str(result.get("error") or "direct browser adapter failed"))
+                text = str(result.get("text") or "")
+                diagnostics = result.get("diagnostics") or {}
+                if not text or diagnostics.get("settledBy") == "stream":
+                    decoded = decode_stream(turn.site or "chatgpt",
+                        captures=diagnostics.get("streams"), bodies=diagnostics.get("streamBodies"))
+                    if decoded is None or not decoded.trustworthy or not decoded.text:
+                        raise RuntimeError("direct adapter returned no trustworthy response")
+                return BrowserResponse(
+                    turn_id=turn.turn_id, text=text,
+                    response_identity=str(result.get("responseIdentity") or turn.turn_id),
+                    conversation_id=result.get("conversationId"),
+                    diagnostics=diagnostics,
+                )
+            time.sleep(0.2)
+        if lease.cancelled.is_set():
+            raise BrowserTurnCancelled(reason=lease.reason, partial_text=lease.progress or "")
+        # No blind retry: the request may already have been submitted.
+        try:
+            lease.page.evaluate("() => globalThis.FancyGPTDirect.cancel()")
+        except Exception:
+            pass
+        raise TimeoutError(
+            f"direct browser turn deadline expired (submission accepted={lease.accepted}, "
+            f"progress chars={len(lease.progress or '')})"
+        )
+
+    def poll_progress(self, turn_id: str) -> str | None:
+        lease = self._leases.get(turn_id)
+        return lease.progress if lease else None
+
+    def cancel_turn(self, turn_id: str, *, generation_epoch: int = 0, reason: str = "cancelled") -> bool:
+        lease = self._leases.get(turn_id)
+        if lease is None or lease.turn.generation_epoch != generation_epoch:
+            return False
+        lease.reason = reason
+        lease.cancelled.set()
+        return True
+
+    def close_turn(self, turn: BrowserTurn) -> None:
+        lease = self._leases.pop(turn.turn_id, None)
+        if lease is not None and not lease.page.is_closed():
+            lease.page.close()

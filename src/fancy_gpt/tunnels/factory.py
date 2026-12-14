@@ -6,7 +6,9 @@ from pathlib import Path
 from typing import Callable
 
 from fancy_gpt.bridge import BridgeBrowserDriver, load_or_create_token
-from fancy_gpt.browser import CDPChatGPTDriver, PlaywrightChatGPTDriver
+from fancy_gpt.browser import PlaywrightChatGPTDriver
+from fancy_gpt.browser.direct_driver import DirectBrowserDriver
+from fancy_gpt.web.runtime.browser_page import CDPPageRuntime
 from fancy_gpt.browser.base import BrowserDriver
 from fancy_gpt.runtime_paths import default_browser_profile, user_data_dir
 
@@ -85,7 +87,7 @@ class TunnelDriverFactory:
         endpoint = self.endpoint(spec)
         if endpoint is None:
             raise RuntimeError(f"CDP tunnel {spec.id} requires an endpoint")
-        return CDPChatGPTDriver(endpoint, headless=False)
+        return DirectBrowserDriver(CDPPageRuntime(endpoint), endpoint=endpoint)
 
     def build(self, spec: TunnelSpec) -> BrowserDriver:
         try:

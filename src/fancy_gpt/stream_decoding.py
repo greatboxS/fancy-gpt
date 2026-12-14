@@ -35,6 +35,7 @@ class DecodedReply:
     status: str | None = None
     end_turn: bool = False
     saw_done: bool = False
+    require_terminal_message: bool = False
     applied: int = 0
     skipped: int = 0
     skipped_text: int = 0
@@ -53,6 +54,8 @@ class DecodedReply:
         """
         return (
             self.saw_done
+            and (not self.require_terminal_message or
+                 (self.status == "finished_successfully" and self.end_turn))
             and not self.unknown_ops
             and self.framing_errors == 0
             and self.skipped_text == 0
@@ -100,7 +103,7 @@ class _Document:
 
 def decode_chatgpt_stream(events: Iterable[str]) -> DecodedReply:
     """Decode ChatGPT's delta_encoding v1 events into the reply they carry."""
-    reply = DecodedReply()
+    reply = DecodedReply(require_terminal_message=True)
     document = _Document()
     last_path: str | None = None
     last_op: str | None = None

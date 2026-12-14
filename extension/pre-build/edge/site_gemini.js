@@ -7,7 +7,7 @@
  */
 (() => {
   const kit = globalThis.FancyGPTSiteKit;
-  const {firstVisible, waitFor, setComposer, looksLikeCompleteJson, stopGeneration,
+  const {firstVisible, waitFor, setComposer, stopGeneration,
          observeText, createCompletionGate, createActivityWaiter} = kit;
 
   const SELECTORS = {
@@ -53,11 +53,7 @@
    * contributes nothing, so listing several costs nothing.
    */
   function isGenerating() {
-    if (firstVisible(SELECTORS.stop)) return true;
-    for (const selector of SELECTORS.generating) {
-      try { if (document.querySelector(selector)) return true; } catch (_) {}
-    }
-    return false;
+    return Boolean(firstVisible(SELECTORS.stop) || firstVisible(SELECTORS.generating));
   }
 
   function responseNodes() {
@@ -110,35 +106,30 @@
     // attribution line such as "Gemini said" -- which is not part of what the
     // model replied and must not reach the parser.
     const content = node.querySelector("message-content") ?? node;
-    // Gemini renders fenced JSON with a visual language label ("JSON") beside
-    // the actual code. innerText includes that site chrome, while the code
-    // element contains only the model payload.
-    const codeBlocks = [...content.querySelectorAll("code")]
-      .map(element => (element.textContent ?? element.innerText ?? "").trim())
-      .filter(Boolean);
-    if (codeBlocks.length === 1) return codeBlocks[0];
+    // Read the whole response. Returning a lone code block used to discard
+    // useful prose before/after it whenever an answer contained one example.
     const text = readWithoutChrome(content);
     return text || null;
   }
 
-  async function settledResponseCount(continuing) {
+  async function settledResponseCount(continuing, deadline) {
     if (!continuing) return responseNodes().length;
     // Gemini hydrates an existing thread after the composer becomes available.
     // A baseline captured before that hydration mistakes the previous answer for
     // the reply to the new prompt.
-    await waitFor(
+    await deadline.wait(
       () => responseNodes().length || null,
       15000,
       "Gemini conversation history did not load",
     );
     let lastCount = -1;
     let stableSince = Date.now();
-    const deadline = Date.now() + 10000;
+    const settleDeadline = Math.min(deadline.deadlineAt, Date.now() + 10000);
     // Its own deadline. This loop once tested the turn's `hardDeadline` and
     // idle clock, neither of which exists here, so resuming a conversation
     // threw a ReferenceError before the prompt was ever sent -- while starting
     // a fresh one, which never reaches this function, worked perfectly.
-    while (Date.now() < deadline) {
+    while (Date.now() < settleDeadline && deadline.remainingMs() > 0) {
       const count = responseNodes().length;
       if (count !== lastCount) {
         lastCount = count;
@@ -146,7 +137,7 @@
       } else if (Date.now() - stableSince >= 1500) {
         return count;
       }
-      await new Promise(resolve => setTimeout(resolve, 200));
+      await new Promise(resolve => setTimeout(resolve, Math.min(200, deadline.remainingMs())));
     }
     return responseNodes().length;
   }
@@ -167,32 +158,39 @@
     if (location.hostname !== "gemini.google.com") {
       throw new Error("FancyGPT Gemini adapter loaded on unexpected host");
     }
-    const composer = await waitFor(
+    const deadline = kit.createDeadline(timeoutMs, "Gemini");
+    const waitWithinDeadline = deadline.wait;
+    const composer = await waitWithinDeadline(
       () => firstVisible(SELECTORS.composer), 20000, "Gemini composer unavailable; sign in first",
     );
-    const baselineCount = await settledResponseCount(Boolean(options.continuing));
+    const baselineCount = await settledResponseCount(Boolean(options.continuing), deadline);
 
     // An established editor drops a single write, so keep writing until the send
     // control appears -- that control is the only reliable acknowledgement that
     // the editor accepted the text.
     let send = null;
     let target = composer;
-    for (let attempt = 0; attempt < 6 && !send; ++attempt) {
+    for (let attempt = 0; attempt < 6 && !send && deadline.remainingMs() > 0; ++attempt) {
       target = firstVisible(SELECTORS.composer) || composer;
       setComposer(target, prompt);
       try {
-        send = await waitFor(
+        send = await waitWithinDeadline(
           () => firstVisible(SELECTORS.send, target.closest("form") ?? document) ?? firstVisible(SELECTORS.send),
           2500,
           "send control not ready yet",
         );
       } catch (_) {
-        await new Promise(resolve => setTimeout(resolve, 600));
+        if (deadline.remainingMs() > 0) {
+          await new Promise(resolve => setTimeout(resolve, Math.min(600, deadline.remainingMs())));
+        }
       }
     }
     if (!send) {
+      const reason = deadline.remainingMs() <= 0
+        ? "Gemini turn timed out while waiting for send control: "
+        : "Gemini send control unavailable: ";
       throw new Error(
-        "Gemini send control unavailable: " + JSON.stringify({
+        reason + JSON.stringify({
           path: location.pathname,
           composerChars: (target?.textContent ?? "").length,
           sendMatches: SELECTORS.send.map(s => document.querySelectorAll(s).length),
@@ -200,7 +198,7 @@
       );
     }
     send.click();
-    await waitFor(() => {
+    await waitWithinDeadline(() => {
       const current = firstVisible(SELECTORS.composer);
       const composerText = current ? (current.value ?? current.textContent ?? "") : "";
       return !composerText.includes(prompt.slice(0, 32)) || isGenerating()
@@ -211,13 +209,14 @@
     // Give up on inactivity rather than elapsed time: a long reasoning turn
     // can legitimately outrun any fixed deadline, and the page is the thing
     // that knows whether it is still working.
-    const idleLimitMs = Math.max(15000, Number(options?.idleTimeoutMs ?? 90000));
-    const hardDeadline = Date.now() + timeoutMs;
+    const requestedIdleLimit = Number(options?.idleTimeoutMs ?? 90000);
+    const idleLimitMs = Number.isFinite(requestedIdleLimit) ? Math.max(1000, requestedIdleLimit) : 90000;
+    const hardDeadline = deadline.deadlineAt;
     let lastActivityAt = Date.now();
     let lastNetworkActivityAt = null;
     let lastSeenText = null;
     let lastReported = null;
-    const gate = createCompletionGate({stabilityMs: 1200});
+    const gate = createCompletionGate({stabilityMs: options?.completionStabilityMs ?? 1200});
     const activity = createActivityWaiter();
     let tickCount = 0;
     let loopIterations = 0;
@@ -260,12 +259,14 @@
         lastActivityAt = Date.now();
         lastSeenText = text;
       }
-      const complete = text != null && looksLikeCompleteJson(text);
-      // The same fact from the network: a hidden document stops being painted,
-      // so the page may never look finished however complete the reply is.
-      const finishedAt = options?.streamFinishedAt?.();
-      const streamSaysDone = finishedAt != null && Date.now() - finishedAt >= 1200;
-      if (gate.observe({text, active, complete}) || (streamSaysDone && text != null)) {
+      const hasResponse = Boolean(text && text.trim());
+      const finishedAt = options?.replyFinishSignal?.();
+      const streamSaysDone = finishedAt?.site === "gemini"
+        && finishedAt.sawDone === true
+        && Number.isFinite(finishedAt.at)
+        && Date.now() - finishedAt.at >= (options?.streamFinishGraceMs ?? 1200);
+      const pageSettled = gate.observe({text, active, hasResponse});
+      if (pageSettled || streamSaysDone) {
         maxEvaluateMs = Math.max(maxEvaluateMs, Date.now() - evaluateStartedAt);
         const diagnostics = {
           ticksReceived: tickCount, loopIterations,
@@ -273,10 +274,10 @@
         };
         release();
         return {
-          text,
+          text: text ?? "",
           responseIdentity: `gemini-response-${baselineCount + 1}`,
           conversationId: currentConversationId(),
-          diagnostics,
+          diagnostics: {...diagnostics, settledBy: pageSettled ? "page" : "stream"},
         };
       }
       maxEvaluateMs = Math.max(maxEvaluateMs, Date.now() - evaluateStartedAt);

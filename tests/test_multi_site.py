@@ -110,10 +110,10 @@ def test_adapter_uses_the_shared_input_path(tmp_path: Path, site_id: str) -> Non
     assert "composer.textContent = prompt" not in source, "the adapter must use the kit, not its own write"
 
 
-def test_gemini_extracts_code_without_the_visual_language_label(tmp_path: Path) -> None:
+def test_gemini_preserves_prose_around_fenced_code_blocks(tmp_path: Path) -> None:
     source = (export_extension("edge", tmp_path / "edge-gemini-code") / "site_gemini.js").read_text(encoding="utf-8")
-    assert 'content.querySelectorAll("code")' in source
-    assert "codeBlocks.length === 1" in source
+    assert "const text = readWithoutChrome(content)" in source
+    assert "codeBlocks.length === 1" not in source
 
 
 def test_gemini_waits_for_existing_history_before_continuing(tmp_path: Path) -> None:
@@ -124,7 +124,7 @@ def test_gemini_waits_for_existing_history_before_continuing(tmp_path: Path) -> 
 
     assert 'continuing: job.conversation?.mode === "continue"' in background
     assert "continuing: Boolean(message.continuing)," in content
-    assert "await settledResponseCount(Boolean(options.continuing))" in gemini
+    assert "await settledResponseCount(Boolean(options.continuing), deadline)" in gemini
     assert '"Gemini conversation history did not load"' in gemini
 
 
@@ -237,12 +237,23 @@ def test_each_adapter_observes_and_disconnects(tmp_path: Path, adapter: str) -> 
 
 
 def test_each_automation_surface_is_closed_with_its_lease(tmp_path: Path) -> None:
-    """Completed jobs leave no window behind and cannot close a peer's."""
+    """Completed jobs release only the exact window owned by their lease."""
     exported = export_extension("edge", tmp_path / "edge-window")
     background = (exported / "background.js").read_text(encoding="utf-8")
     assert "async function releaseSurface(" in background
     assert "surfaceLeases.delete(lease.leaseId)" in background
-    assert "ext.windows.remove(lease.windowId)" in background
+    assert "await closeWindow(lease.windowId)" in background
+    assert "async function closeWindow(windowId)" in background
+
+
+def test_one_absolute_deadline_covers_composer_submission_and_response(tmp_path: Path) -> None:
+    exported = export_extension("edge", tmp_path / "edge-absolute-deadline")
+    kit = (exported / "site_kit.js").read_text(encoding="utf-8")
+    assert "function createDeadline(timeoutMs" in kit
+    for adapter in ("site_chatgpt.js", "site_gemini.js", "site_extra.js"):
+        source = (exported / adapter).read_text(encoding="utf-8")
+        assert "kit.createDeadline(timeoutMs" in source, f"{adapter} must start the budget before composer discovery"
+        assert "deadline.deadlineAt" in source, f"{adapter} must use the same deadline for response capture"
 
 
 def test_completion_is_gated_not_inferred_from_one_signal(tmp_path: Path) -> None:
@@ -257,6 +268,27 @@ def test_completion_is_gated_not_inferred_from_one_signal(tmp_path: Path) -> Non
         source = (exported / adapter).read_text(encoding="utf-8")
         assert "createCompletionGate(" in source, f"{adapter} must gate completion"
         assert "gate.observe(" in source, f"{adapter} must consult the gate"
+
+
+def test_reply_completion_signal_is_bound_to_measured_model_endpoints(tmp_path: Path) -> None:
+    exported = export_extension("edge", tmp_path / "edge-reply-completion")
+    content = (exported / "content.js").read_text(encoding="utf-8")
+    chatgpt = (exported / "site_chatgpt.js").read_text(encoding="utf-8")
+    gemini = (exported / "site_gemini.js").read_text(encoding="utf-8")
+
+    assert 'report.sawDone === true' in content
+    assert '"backend-api"' in content and 'segments.at(-1) === "conversation"' in content
+    assert 'segments.at(-1) === "StreamGenerate"' in content
+    assert "function replySiteForPath(path)" in content
+    assert "replyNetworkActivityAt = networkActivityAt" in content
+    assert 'report.kind === "activity" || report.kind === "request-start"' in content
+    assert 'siteId === "chatgpt" || siteId === "gemini"' in content
+    page_hook = (exported / "page_hook.js").read_text(encoding="utf-8")
+    assert 'kind: "request-start"' in page_hook
+    assert 'finishedAt?.site === "chatgpt"' in chatgpt
+    assert 'finishedAt?.site === "gemini"' in gemini
+    assert 'replyFinishSignal: () => replyFinished' in content
+    assert "networkActivityAt: () =>" in content
 
 
 def test_the_turn_loop_is_woken_by_activity_not_only_a_timer(tmp_path: Path) -> None:
@@ -297,13 +329,23 @@ def test_the_tick_uses_a_port_not_a_service_worker_timer(tmp_path: Path) -> None
 
 
 def test_submission_is_verified_rather_than_assumed(tmp_path: Path) -> None:
-    """A click the page ignores otherwise waits out the whole timeout."""
+    """A rerendered/cleared composer must not make an ignored click look sent."""
     exported = export_extension("edge", tmp_path / "edge-submit")
     source = (exported / "site_chatgpt.js").read_text(encoding="utf-8")
-    assert "did not accept the submitted prompt" in source
-    # The check must be synchronous: waitFor does not await its getter, so an
-    # async one is always truthy and every submission looks accepted.
-    assert "const submitted = () => {" in source
+    assert "did not accept the submitted prompt after verified retries" in source
+    assert "const submissionEvidence = () => {" in source
+    # Clearing alone is unsafe: ChatGPT can replace the composer during
+    # hydration without ever creating a user turn.
+    assert 'if (!composerText.includes(prompt.slice(0, 32))) return true;' not in source
+    # Positive evidence and a retry must survive current ChatGPT rerenders.
+    assert 'return {kind: "user-turn", userTurnId};' in source
+    assert 'return {kind: "generating"};' in source
+    assert 'return {kind: "conversation-route"};' in source
+    assert 'return {kind: "network-and-cleared"};' in source
+    assert "Re-acquire everything for every retry" in source
+    assert "setComposer(target, prompt);" in source
+    assert "form.requestSubmit" in source
+    assert "submitEvidence" in source
 
 
 def test_gemini_selectors_do_not_depend_on_a_language(tmp_path: Path) -> None:

@@ -27,9 +27,32 @@
     while (Date.now() < deadline) {
       const value = getter();
       if (value) return value;
-      await new Promise(resolve => setTimeout(resolve, 200));
+      const remaining = deadline - Date.now();
+      if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(200, remaining)));
     }
     throw new Error(message);
+  }
+
+  // One absolute budget covers composer discovery, submission, and response
+  // capture. A slow/missing composer must not consume extra time before the
+  // response timeout even begins.
+  function createDeadline(timeoutMs, label = "turn") {
+    const requested = Number(timeoutMs);
+    const duration = Number.isFinite(requested) && requested > 0 ? requested : 300000;
+    const deadlineAt = Date.now() + duration;
+    const remainingMs = () => Math.max(0, deadlineAt - Date.now());
+    const wait = (getter, capMs, message) => {
+      const remaining = remainingMs();
+      if (remaining <= 0) {
+        return Promise.reject(new Error(`${label} exceeded its deadline while ${message}`));
+      }
+      const cap = Number(capMs);
+      return waitFor(getter, Math.min(
+        Number.isFinite(cap) && cap > 0 ? cap : remaining,
+        remaining,
+      ), message);
+    };
+    return {deadlineAt, remainingMs, wait};
   }
 
   function findButtonByText(pattern, root = document) {
@@ -465,14 +488,16 @@
     let candidateText = null;
     let candidateSince = 0;
     return {
-      observe({text, active, complete}) {
-        if (active || !text || !complete) {
+      observe({text, active, hasResponse}) {
+        // This gate answers "has this turn stopped changing?", not "does its
+        // content parse?". JSON/schema validation belongs after capture.
+        if (active || !text || !hasResponse) {
           candidateText = null;
           return null;
         }
         if (text !== candidateText) {
-          // New text restarts the window: this is what stops a momentarily
-          // valid JSON prefix from resolving.
+          // New text restarts the window, so a stable-looking prefix cannot
+          // resolve before the page or stream reports the actual end.
           candidateText = text;
           candidateSince = now();
           return null;
@@ -543,13 +568,14 @@
   }
 
   // Stamped at export time; every adapter reports this one value.
-  const BUILD = "3506d584d1bb";
+  const BUILD = "f4ceefc0eff6";
 
   globalThis.FancyGPTSiteKit = {
     build: BUILD,
     visible,
     firstVisible,
     waitFor,
+    createDeadline,
     findButtonByText,
     selectAll,
     setComposer,

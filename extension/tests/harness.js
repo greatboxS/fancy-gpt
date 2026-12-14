@@ -30,6 +30,18 @@ function loadAdapters(names, host = null) {
   for (const name of ["site_kit.js", ...names]) {
     vm.runInThisContext(fs.readFileSync(path.join(COMMON, name), "utf8"), {filename: name});
   }
+  // Adapter tests can shorten only the wall-clock wait while preserving the
+  // production defaults. The gate's state transitions are tested separately
+  // with a fake clock in test_site_kit.js.
+  const defaults = globalThis.__fancyAdapterTestDefaults;
+  if (defaults) {
+    for (const adapter of Object.values(globalThis.FancyGPTSites ?? {})) {
+      if (typeof adapter.executeTurn !== "function") continue;
+      const execute = adapter.executeTurn.bind(adapter);
+      adapter.executeTurn = (prompt, timeoutMs, onProgress, options = {}) =>
+        execute(prompt, timeoutMs, onProgress, {...defaults, ...(options ?? {})});
+    }
+  }
 }
 
 function test(name, fn) {

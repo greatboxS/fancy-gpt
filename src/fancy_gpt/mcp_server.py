@@ -98,10 +98,14 @@ def run_request_automatic(
     tunnel_id: str | None = None,
     tunnel_policy: str | None = None,
 ) -> FinalReport:
-    """Run planner + final turns through a runtime-selected browser tunnel.
+    """Run the evidence-based two-pass review through a selected browser tunnel.
 
     `tunnel_id` overrides request.tunnel. When omitted, the resolver probes
     available tunnel compositions and applies request.tunnel_policy.
+
+    Planner and final payloads remain structured because they drive research
+    and validation. For a short direct question that should be answered
+    naturally in one turn, use `ask_focused` instead.
     """
     manager = _manager()
     root = Path(os.getenv("FANCY_GPT_WORKDIR", ".fancy-gpt"))
@@ -572,6 +576,12 @@ def ask_focused(
     tunnel_policy: str = "auto",
     site: str | None = None,
 ) -> FocusedAnswer:
+    """One-pass, natural-text-first answer for focused questions.
+
+    Unlike the automatic review workflow, this tool does not require JSON from
+    the model; it preserves plain text/Markdown and accepts structured metadata
+    only as an optional compatibility format.
+    """
     service = _project_service()
     session = service.session(project_id, session_id) if project_id and session_id else None
     work_engine = _engine()

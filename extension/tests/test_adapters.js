@@ -7,6 +7,12 @@
 const {loadAdapters, test, assert, assertEqual, rejects, report} = require("./harness.js");
 const {StubElement} = require("./dom_stub.js");
 
+// These are test-only wait overrides; production keeps 1.2-1.5s quiet windows.
+globalThis.__fancyAdapterTestDefaults = {
+  completionStabilityMs: 40,
+  streamFinishGraceMs: 40,
+};
+
 const ENVELOPE = '{"type":"message","text":"done"}';
 const ENVELOPE_WITH_REFS =
   '{"type":"outcome","edit":{"old_ref":"E1-OLD","new_ref":"E1-NEW"}}';
@@ -50,6 +56,53 @@ function stopControl() {
 }
 
 async function main() {
+  await test("chatgpt timeout includes composer submission readiness", async () => {
+    loadAdapters(["site_chatgpt.js"]);
+    const {send} = chatgptPage();
+    send.hidden = true;
+    const startedAt = Date.now();
+    let error = null;
+    try {
+      await globalThis.FancyGPTSites.chatgpt.executeTurn("PROMPT-DEADLINE", 350, null, {});
+    } catch (caught) { error = caught; }
+    assert(error && /timed out|unavailable/i.test(error.message), "the missing send control is reported");
+    assert(Date.now() - startedAt < 700, "pre-submit waits share the turn deadline");
+  });
+
+  await test("gemini timeout includes composer submission readiness", async () => {
+    loadAdapters(["site_gemini.js"], "gemini.google.com");
+    const composer = new StubElement("div", {contentEditable: "true", role: "textbox"});
+    const send = new StubElement("button", {class: "send-button"});
+    send.hidden = true;
+    document.body.append(composer);
+    document.body.append(send);
+    document._composerTarget = composer;
+    const startedAt = Date.now();
+    let error = null;
+    try {
+      await globalThis.FancyGPTSites.gemini.executeTurn("PROMPT-DEADLINE", 350, null, {});
+    } catch (caught) { error = caught; }
+    assert(error && /timed out|unavailable/i.test(error.message), "the missing send control is reported");
+    assert(Date.now() - startedAt < 700, "pre-submit waits share the turn deadline");
+  });
+
+  await test("glm timeout includes send-control readiness", async () => {
+    loadAdapters(["site_extra.js", "site_glm.js"], "chat.z.ai");
+    const composer = new StubElement("textarea");
+    const send = new StubElement("button", {class: "send-button"});
+    send.hidden = true;
+    document.body.append(composer);
+    document.body.append(send);
+    document._composerTarget = composer;
+    const startedAt = Date.now();
+    let error = null;
+    try {
+      await globalThis.FancyGPTSites.glm.executeTurn("PROMPT-DEADLINE", 350, null, {});
+    } catch (caught) { error = caught; }
+    assert(error && /deadline|unavailable/i.test(error.message), "the missing send control is reported");
+    assert(Date.now() - startedAt < 700, "pre-submit waits share the turn deadline");
+  });
+
   // -- MCP-only adapters: site_extra.js, site_grok.js, site_kimi.js,
   // site_glm.js --------------------------------------------------------------
   for (const [site, host] of [["grok", "grok.com"], ["kimi", "www.kimi.com"], ["glm", "chat.z.ai"]]) {
@@ -97,6 +150,34 @@ async function main() {
     assertEqual(result.conversationId, null, "a private turn is never persisted as a binding");
   });
 
+  await test("glm returns Markdown with a code block and ignores hidden stale busy state", async () => {
+    loadAdapters(["site_extra.js", "site_glm.js"], "chat.z.ai");
+    const composer = new StubElement("textarea");
+    const send = new StubElement("button", {class: "send-button"});
+    const hiddenBusy = new StubElement("div", {"aria-busy": "true"});
+    hiddenBusy.hidden = true;
+    document.body.append(composer);
+    document.body.append(send);
+    document.body.append(hiddenBusy);
+    document._composerTarget = composer;
+    send.onclick = () => composer.setText("");
+
+    const running = globalThis.FancyGPTSites.glm.executeTurn("PROMPT-GLM", 6000, null, {});
+    setTimeout(() => {
+      const response = new StubElement("div", {class: "markdown"});
+      response.append(new StubElement("div", {text: "Before the example."}));
+      const pre = new StubElement("pre");
+      pre.append(new StubElement("code", {text: "console.log('local')"}));
+      response.append(pre);
+      response.append(new StubElement("div", {text: "After the example."}));
+      document.body.append(response);
+    }, 50);
+    const result = await running;
+    assert(result.text.includes("Before the example."), "leading prose is preserved");
+    assert(result.text.includes("console.log('local')"), "code is preserved");
+    assert(result.text.includes("After the example."), "trailing prose is preserved");
+  });
+
   // -- ChatGPT: a normal turn ------------------------------------------------
   await test("chatgpt submits the prompt and returns the settled reply", async () => {
     loadAdapters(["site_chatgpt.js"]);
@@ -116,6 +197,63 @@ async function main() {
     assertEqual(result.responseIdentity, "turn-1", "bound to the turn it created");
     assert(result.diagnostics?.waiter, "successful turns expose waiter diagnostics");
     assert(typeof result.diagnostics.maxEvaluateMs === "number", "evaluation cost is measured");
+  });
+
+  await test("chatgpt returns a completed matching stream when no assistant node is painted", async () => {
+    loadAdapters(["site_chatgpt.js"]);
+    const {composer, send} = chatgptPage();
+    send.onclick = () => {
+      composer.setText("");
+      userTurn("user-hidden-stream", "PROMPT-HIDDEN");
+    };
+    const adapter = globalThis.FancyGPTSites.chatgpt;
+    let finishedAt = null;
+    const running = adapter.executeTurn("PROMPT-HIDDEN", 8000, null, {
+      replyFinishSignal: () => finishedAt,
+    });
+    setTimeout(() => {
+      finishedAt = {
+        site: "chatgpt", path: "/backend-api/conversation", sawDone: true, at: Date.now(),
+      };
+    }, 50);
+    const result = await running;
+    assertEqual(result.text, "", "the DOM is not fabricated when it never painted the response");
+    assertEqual(result.responseIdentity, "chatgpt-stream", "the completed stream binds the response");
+    assertEqual(result.diagnostics.settledBy, "stream");
+  });
+
+  await test("chatgpt settles stable Markdown without requiring JSON", async () => {
+    loadAdapters(["site_chatgpt.js"]);
+    chatgptPage();
+    const adapter = globalThis.FancyGPTSites.chatgpt;
+    const markdown = "# Local model answer\\n\\nThe result is **usable** and needs no JSON wrapper.";
+    const running = adapter.executeTurn("PROMPT-MARKDOWN", 8000, null, {});
+    await replyAfterSend("turn-markdown", markdown);
+    const result = await running;
+    assertEqual(result.text, markdown, "the complete Markdown answer is returned unchanged");
+    assertEqual(result.responseIdentity, "turn-markdown", "the response remains bound to its new turn");
+  });
+
+  await test("chatgpt binds a new DIL response identity and uses native input only once", async () => {
+    loadAdapters(["site_chatgpt.js"]);
+    const {composer, send} = chatgptPage();
+    document.body.append(new StubElement("div", {
+      "data-dil-response": "", "data-dil-message-id": "old-message", text: "OLD",
+    }));
+    let fills = 0, submits = 0;
+    const result = await globalThis.FancyGPTSites.chatgpt.executeTurn("PROMPT-DIL", 8000, null, {
+      fillComposer: async (element, prompt) => { fills++; element.setText(prompt); },
+      submitControl: async element => {
+        submits++; element.click(); composer.setText("");
+        setTimeout(() => document.body.append(new StubElement("div", {
+          "data-dil-response": "", "data-dil-message-id": "new-message", text: "DIL reply.",
+        })), 50);
+      },
+    });
+    assertEqual(result.responseIdentity, "dil:new-message", "bind only the new DIL response");
+    assertEqual(result.text, "DIL reply.", "return DIL text without JSON");
+    assertEqual(fills, 1, "native fill only once");
+    assertEqual(submits, 1, "native click only once");
   });
 
   await test("chatgpt reads message content without turn action labels", async () => {
@@ -269,7 +407,10 @@ async function main() {
     const adapter = globalThis.FancyGPTSites.chatgpt;
     const seen = [];
 
-    const running = adapter.executeTurn("PROMPT-B", 8000, text => seen.push(text), {});
+    const running = adapter.executeTurn("PROMPT-B", 8000, text => seen.push(text), {
+      // Keep the observer open across the three deliberately spaced updates.
+      completionStabilityMs: 500,
+    });
     const turn = await replyAfterSend("turn-1", '{"type":"message","text":"par');
     // The observer is attached once the adapter binds the reply, so wait for
     // the first report before simulating further rendering.
@@ -324,7 +465,7 @@ async function main() {
     document._composerTarget = composer;
     // No send button ever appears.
     const adapter = globalThis.FancyGPTSites.chatgpt;
-    await rejects(adapter.executeTurn("PROMPT-E", 3000, null, {}), /send control unavailable/i,
+    await rejects(adapter.executeTurn("PROMPT-E", 1500, null, {}), /send control unavailable/i,
       "a composer that never reveals send must fail explicitly");
   });
 
@@ -374,7 +515,10 @@ async function main() {
   await test("chatgpt cancellation after acceptance but before a reply", async () => {
     loadAdapters(["site_chatgpt.js"]);
     const {composer, send} = chatgptPage();
-    send.onclick = () => composer.setText("");
+    send.onclick = () => {
+      composer.setText("");
+      userTurn("turn-cancelled-user", "PROMPT-H2");
+    };
     const adapter = globalThis.FancyGPTSites.chatgpt;
     let cancelled = false;
     const running = adapter.executeTurn("PROMPT-H2", 6000, null, {isCancelled: () => cancelled});
@@ -436,16 +580,20 @@ async function main() {
     // indistinguishable from a slow model, until a human clicked submit.
     send.onclick = () => {};
     const adapter = globalThis.FancyGPTSites.chatgpt;
-    await rejects(adapter.executeTurn("PROMPT-J", 20000, null, {}), /did not accept/i,
+    await rejects(adapter.executeTurn("PROMPT-J", 8000, null, {}), /did not accept/i,
       "an ignored submission must be reported, not waited out");
     assert(send.clicks >= 2, `the click should be retried, saw ${send.clicks}`);
   });
 
-  await test("chatgpt accepts a submission once the composer is cleared", async () => {
+  await test("chatgpt accepts a submission once a user turn appears", async () => {
     loadAdapters(["site_chatgpt.js"]);
     const {composer, send} = chatgptPage();
-    // The real page clears the composer when it takes the prompt.
-    send.onclick = () => composer.setText("");
+    // Clearing alone is not sufficient evidence; the page must materialize
+    // the submitted user turn (or another positive acceptance signal).
+    send.onclick = () => {
+      composer.setText("");
+      userTurn("turn-submit-user", "PROMPT-K");
+    };
     const adapter = globalThis.FancyGPTSites.chatgpt;
     const running = adapter.executeTurn("PROMPT-K", 8000, null, {});
     await replyAfterSend("turn-1", ENVELOPE);
@@ -512,18 +660,22 @@ async function main() {
     globalThis.FANCY_GPT_RAW_TEXT_PROBE = false;
     loadAdapters(["site_chatgpt.js"]);
     chatgptPage();
+    // A stale stop control proves the matching network completion is authoritative.
+    stopControl();
     const adapter = globalThis.FancyGPTSites.chatgpt;
     let finishedAt = null;
 
     const running = adapter.executeTurn("PROMPT-S", 9000, null, {
-      streamFinishedAt: () => finishedAt,
+      replyFinishSignal: () => finishedAt,
     });
     setTimeout(() => {
       // Frozen mid-reply, exactly as an unpainted page leaves it.
       const turn = assistantTurn("turn-1", "");
       turn.append(new StubElement("div", {class: "markdown", text: '{"type":"message","text":"par'}));
       // And the network reports the reply is over.
-      finishedAt = Date.now();
+      finishedAt = {
+        site: "chatgpt", path: "/backend-api/conversation", sawDone: true, at: Date.now(),
+      };
     }, 50);
 
     const result = await running;
@@ -582,6 +734,55 @@ async function main() {
     assertEqual(result.text, ENVELOPE, "only the model's own reply is returned");
   });
 
+  await test("gemini can settle from its matching completed response when the DOM is unpainted", async () => {
+    loadAdapters(["site_gemini.js"], "gemini.google.com");
+    const composer = new StubElement("div", {contentEditable: "true", role: "textbox"});
+    const send = new StubElement("button", {class: "send-button"});
+    document.body.append(composer);
+    document.body.append(send);
+    document._composerTarget = composer;
+    send.onclick = () => composer.setText("");
+    const adapter = globalThis.FancyGPTSites.gemini;
+    let finishedAt = null;
+    const running = adapter.executeTurn("PROMPT-HIDDEN-GEMINI", 8000, null, {
+      replyFinishSignal: () => finishedAt,
+    });
+    setTimeout(() => {
+      finishedAt = {
+        site: "gemini", path: "/_/BardChatUi/data/StreamGenerate", sawDone: true, at: Date.now(),
+      };
+    }, 50);
+    const result = await running;
+    assertEqual(result.text, "", "the adapter does not invent DOM text for an unpainted page");
+    assertEqual(result.diagnostics.settledBy, "stream", "the matching response end settles the turn");
+  });
+
+  await test("gemini preserves prose around a single fenced code block", async () => {
+    loadAdapters(["site_gemini.js"], "gemini.google.com");
+    const composer = new StubElement("div", {contentEditable: "true", role: "textbox"});
+    const send = new StubElement("button", {class: "send-button"});
+    document.body.append(composer);
+    document.body.append(send);
+    document._composerTarget = composer;
+    const adapter = globalThis.FancyGPTSites.gemini;
+    const running = adapter.executeTurn("PROMPT-GEMINI-MARKDOWN", 8000, null, {});
+    setTimeout(() => {
+      const response = new StubElement("model-response", {});
+      const content = new StubElement("message-content", {class: "model-response-text"});
+      content.append(new StubElement("div", {text: "Before the example."}));
+      const pre = new StubElement("pre");
+      pre.append(new StubElement("code", {text: "console.log('hello')"}));
+      content.append(pre);
+      content.append(new StubElement("div", {text: "After the example."}));
+      response.append(content);
+      document.body.append(response);
+    }, 60);
+    const result = await running;
+    assert(result.text.includes("Before the example."), "prose before code is retained");
+    assert(result.text.includes("console.log('hello')"), "the fenced code is retained");
+    assert(result.text.includes("After the example."), "prose after code is retained");
+  });
+
   await test("gemini finds its controls without relying on a language", async () => {
     loadAdapters(["site_gemini.js"], "gemini.google.com");
     // A UI in a language none of the aria-labels cover.
@@ -637,7 +838,7 @@ async function main() {
 
     // A long reasoning turn: the site keeps saying it is working, and produces
     // no new text for longer than the idle limit would allow on its own.
-    const running = adapter.executeTurn("PROMPT-O", 20000, null, {idleTimeoutMs: 15000});
+    const running = adapter.executeTurn("PROMPT-O", 5000, null, {idleTimeoutMs: 2500});
     await replyAfterSend("turn-1", "Thinking");
     await new Promise(resolve => setTimeout(resolve, 600));
     // Still generating, so the turn must still be alive.
@@ -656,11 +857,16 @@ async function main() {
   await test("a stalled turn reports how long it was inactive", async () => {
     loadAdapters(["site_chatgpt.js"]);
     const {composer, send} = chatgptPage();
-    send.onclick = () => composer.setText("");
+    send.onclick = () => {
+      composer.setText("");
+      userTurn("turn-stalled-user", "PROMPT-P");
+    };
     const adapter = globalThis.FancyGPTSites.chatgpt;
-    // Nothing ever appears and nothing claims to be generating.
+    // The prompt is genuinely accepted, but no assistant turn ever appears and
+    // nothing claims to be generating. This isolates response inactivity from
+    // submission acceptance.
     await rejects(
-      adapter.executeTurn("PROMPT-P", 30000, null, {idleTimeoutMs: 15000}),
+      adapter.executeTurn("PROMPT-P", 5000, null, {idleTimeoutMs: 2500}),
       /stalled|no activity/i,
       "a stall must be reported as inactivity, with its diagnostic",
     );

@@ -79,6 +79,7 @@ src/fancy_gpt/browser/__init__.py
 src/fancy_gpt/browser/base.py
 src/fancy_gpt/browser/binding.py
 src/fancy_gpt/browser/cdp_driver.py
+src/fancy_gpt/browser/direct_driver.py
 src/fancy_gpt/browser/errors.py
 src/fancy_gpt/browser/fake.py
 src/fancy_gpt/browser/playwright_driver.py
@@ -152,6 +153,7 @@ tests/test_code_change.py
 tests/test_context.py
 tests/test_conversation_continuity.py
 tests/test_conversation_index.py
+tests/test_direct_driver.py
 tests/test_engine.py
 tests/test_execution.py
 tests/test_extension_assets.py
@@ -165,6 +167,7 @@ tests/test_gateway_hardening.py
 tests/test_gateway_limits_lineage.py
 tests/test_gateway_retention.py
 tests/test_gateway_streaming.py
+tests/test_gateway_tool_protocol.py
 tests/test_gateway_trace.py
 tests/test_gateway_transport.py
 tests/test_install_once.py

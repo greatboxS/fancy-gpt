@@ -278,19 +278,26 @@ class ReviewEngine:
             )
             planner_response_path = self.store.write_model(request_id, "planner-response.json", planner_response)
             emit("manifest-validate")
-            planner_payload, planner_response = parse_or_reask(
+
+            def persist_planner_attempt(reply, attempt: int) -> None:
+                name = "planner-response.json" if attempt == 0 else f"planner-response-reask-{attempt}.json"
+                path = self.store.write_model(request_id, name, reply)
+                self.store.update_status(request_id, planner_response_file=str(path))
+
+            manifest, planner_response = parse_or_reask(
                 provider,
                 planner_request,
                 planner_response,
                 parse_json_object,
+                validate=lambda payload: self._validate_manifest(payload, route),
                 on_progress=lambda text: self.store.update_progress(request_id, text),
-                on_response=lambda reply, attempt: self.store.write_model(
-                    request_id,
-                    "planner-response.json" if attempt == 0 else f"planner-response-reask-{attempt}.json",
-                    reply,
-                ),
+                on_response=persist_planner_attempt,
             )
-            manifest = self._validate_manifest(planner_payload, route)
+            # Point request inspection at the response that actually passed
+            # parsing and semantic validation, not the first failed attempt.
+            planner_response_path = self.store.write_model(
+                request_id, "planner-response-accepted.json", planner_response
+            )
             self.store.write_model(request_id, "research-manifest.json", manifest)
 
             emit("context-build")
@@ -335,23 +342,26 @@ class ReviewEngine:
                 self.store.update_status(request_id, conversation_id=final_response.conversation_id)
                 final_response_path = self.store.write_model(request_id, "final-response.json", final_response)
                 emit("report-validate")
-                final_payload, final_response = parse_or_reask(
+
+                def persist_final_attempt(reply, attempt: int) -> None:
+                    name = "final-response.json" if attempt == 0 else f"final-response-reask-{attempt}.json"
+                    path = self.store.write_model(request_id, name, reply)
+                    self.store.update_status(request_id, final_response_file=str(path))
+
+                report, final_response = parse_or_reask(
                     provider,
                     final_request,
                     final_response,
                     parse_json_object,
-                    on_response=lambda reply, attempt: self.store.write_model(
-                        request_id,
-                        "final-response.json" if attempt == 0 else f"final-response-reask-{attempt}.json",
-                        reply,
+                    validate=lambda payload: self._validate_report(
+                        request_id, request, route, manifest, payload
                     ),
+                    on_response=persist_final_attempt,
                 )
-                report = self._validate_report(
-                    request_id,
-                    request,
-                    route,
-                    manifest,
-                    final_payload,
+                # Preserve a stable pointer to the accepted response while all
+                # raw attempts remain available for diagnosis.
+                final_response_path = self.store.write_model(
+                    request_id, "final-response-accepted.json", final_response
                 )
                 result_path = self.store.write_model(request_id, "final-result.json", report)
                 self.store.transition(

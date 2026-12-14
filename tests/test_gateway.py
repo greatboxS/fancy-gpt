@@ -91,13 +91,14 @@ def test_browser_prompt_compacts_large_claude_metadata() -> None:
     assert len(prompt) < 700_000
 
 
-def test_gateway_prompt_keeps_exact_output_requests_inside_json_envelope(tmp_path: Path) -> None:
+def test_gateway_text_only_prompt_respects_exact_output_without_envelope(tmp_path: Path) -> None:
     manager = Manager()
     service = GatewayService(tmp_path, manager=manager)
     service.execute(normalize_gemini({"contents": [{"role": "user", "parts": [{"text": "Return exactly HELLO"}]}]}, "fancy-gemini"))
     prompt = manager.model.requests[0].prompt
-    assert "Return exactly one valid JSON object" in prompt
-    assert "exact output in the `text` field" in prompt
+    assert "Do not add a response envelope" in prompt
+    assert "Respect any exact output requested" in prompt
+    assert "Return exactly one valid JSON object" not in prompt
 
 
 def test_gateway_context_ledger_and_tool_calls(tmp_path: Path) -> None:

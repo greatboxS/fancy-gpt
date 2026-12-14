@@ -1,5 +1,6 @@
 /* Content dispatcher. No site-specific selectors belong here. */
-const ext = globalThis.browser ?? globalThis.chrome;
+const directTransport = globalThis.FancyGPTDirectTransport;
+const ext = directTransport ?? globalThis.browser ?? globalThis.chrome;
 
 /* Jobs the controller asked to stop. The adapter's poll loop consults this,
  * so cancelling is a cooperative check rather than an attempt to kill a
@@ -78,8 +79,20 @@ function installPageHook() {
 const CAPTURES = 6;
 let streamedEvents = [];
 let streamedBody = [];
-let streamFinishedAt = null;
+let replyFinished = null;
 let networkActivityAt = null;
+let replyNetworkActivityAt = null;
+
+function replySiteForPath(path) {
+  const segments = String(path ?? "").split("/").filter(Boolean);
+  if (
+    segments[0] === "backend-api"
+    && segments.at(-1) === "conversation"
+    && segments.length <= 3
+  ) return "chatgpt";
+  if (segments.at(-1) === "StreamGenerate") return "gemini";
+  return null;
+}
 
 function sizeOf(report) {
   if (Array.isArray(report.events)) return report.events.join("").length;
@@ -109,11 +122,24 @@ window.addEventListener("message", event => {
   // A response body that grew while it loaded, which is how a site answering
   // over XHR rather than a server-sent stream delivers its reply.
   if (report.kind === "body") { remember(streamedBody, report); return; }
-  if (report.kind === "activity") { networkActivityAt = Date.now(); return; }
+  if (report.kind === "activity" || report.kind === "request-start") {
+    networkActivityAt = Date.now();
+    if (replySiteForPath(report.path)) replyNetworkActivityAt = networkActivityAt;
+    return;
+  }
   // A reply-shaped response has ended. Recorded rather than acted on here: the
   // adapter decides what to do with it, and the runtime decides what the bytes
   // meant.
-  if (report.kind === "finished") { streamFinishedAt = Date.now(); return; }
+  if (report.kind === "finished") {
+    // Only a measured model-reply endpoint may end a browser turn. Other SSE
+    // streams (telemetry, title generation, etc.) are not completion evidence.
+    const path = String(report.path ?? "");
+    const site = replySiteForPath(path);
+    if (report.sawDone === true && site) {
+      replyFinished = {at: Date.now(), site, path, sawDone: true};
+    }
+    return;
+  }
   pageHookReports.push(report);
   // Only the recent ones: this is a diagnostic, not a log.
   if (pageHookReports.length > 8) pageHookReports.shift();
@@ -129,7 +155,7 @@ window.addEventListener("message", event => {
  * too old for MAIN-world content scripts. The element is the fallback for that
  * case, and the turn reports which world it ended up in either way.
  */
-if (hookLandedInTheWrongWorld()) installPageHook();
+if (!directTransport && hookLandedInTheWrongWorld()) installPageHook();
 
 ext.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "fancy_cancel_turn") {
@@ -147,8 +173,9 @@ ext.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   let closeTickPort = () => {};
   if (message.type === "fancy_execute_turn") {
-    streamFinishedAt = null;
+    replyFinished = null;
     networkActivityAt = null;
+    replyNetworkActivityAt = null;
     streamedEvents = [];
     streamedBody = [];
   }
@@ -162,6 +189,10 @@ ext.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           generationEpoch: message.generationEpoch, text,
         }).catch(() => {}),
         {
+          // Native browser input is available only for the direct runtime.
+          // The extension retains its existing in-page submit implementation.
+          submitControl: directTransport?.submitControl,
+          fillComposer: directTransport?.fillComposer,
           continuing: Boolean(message.continuing),
           temporary: Boolean(message.temporary),
           isCancelled: () => cancelledJobs.has(String(message.jobId ?? "")),
@@ -173,8 +204,14 @@ ext.runtime.onMessage.addListener((message, _sender, sendResponse) => {
            * response that already ended. This is the same fact, from the one
            * place that does not depend on rendering.
            */
-          streamFinishedAt: () => streamFinishedAt,
-          networkActivityAt: () => networkActivityAt,
+          replyFinishSignal: () => replyFinished,
+          // ChatGPT submission acceptance and Gemini completion must not be
+          // satisfied by unrelated page telemetry. Generic sites retain the
+          // broader activity signal because their endpoints are not mapped.
+          networkActivityAt: () =>
+            siteId === "chatgpt" || siteId === "gemini"
+              ? replyNetworkActivityAt
+              : networkActivityAt,
           onSubmitted: () => ext.runtime.sendMessage({
             type: "fancy_turn_submitted", jobId: message.jobId, leaseId: message.leaseId,
             generationEpoch: message.generationEpoch,
@@ -190,7 +227,7 @@ ext.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         pageHook: pageHookReports.slice(),
         streams: streamedEvents.slice(),
         streamBodies: streamedBody.slice(),
-        pageHookWorld: hookLandedInTheWrongWorld() ? "isolated" : "page",
+        pageHookWorld: directTransport ? "page" : hookLandedInTheWrongWorld() ? "isolated" : "page",
       },
     }))
     .catch(error => sendResponse({ok: false, error: String(error?.message ?? error)}))

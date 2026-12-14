@@ -96,16 +96,15 @@ class ExecutionStore:
     def save(self, status: ExecutionStatus) -> None:
         self._atomic_write(self._path(status.execution_id), status.model_dump_json(indent=2))
 
-    def save_raw_response(self, execution_id: str, raw_text: str) -> Path:
-        """Keep the model's own words next to the execution record.
-
-        A team or focused turn that fails schema/JSON validation is otherwise
-        undiagnosable: the two-pass review path writes final-response.json, but
-        these one-turn paths kept nothing at all.
-        """
-        path = self.root / f"{execution_id}.response.txt"
-        self._atomic_write(path, raw_text)
-        return path
+    def save_raw_response(self, execution_id: str, raw_text: str, *, attempt: int = 0) -> Path:
+        """Keep every raw model attempt and maintain a stable latest-response file."""
+        if attempt < 0:
+            raise ValueError("response attempt must be non-negative")
+        attempt_path = self.root / f"{execution_id}.response.attempt-{attempt}.txt"
+        self._atomic_write(attempt_path, raw_text)
+        latest_path = self.root / f"{execution_id}.response.txt"
+        self._atomic_write(latest_path, raw_text)
+        return attempt_path
 
     def save_diagnostics(self, execution_id: str, diagnostics: dict) -> Path:
         """Keep what the adapter could see, next to what it returned.
@@ -302,7 +301,9 @@ class ExecutionCoordinator:
                     assignment,
                     provider,
                     request_id=status.request_id,
-                    on_raw_response=lambda text: self.store.save_raw_response(status.execution_id, text),
+                    on_raw_response=lambda text, attempt: self.store.save_raw_response(
+                        status.execution_id, text, attempt=attempt
+                    ),
                 )
             status = self._update(status, phase=ExecutionPhase.COMPLETE)
             return outcome

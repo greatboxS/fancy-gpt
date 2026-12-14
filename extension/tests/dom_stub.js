@@ -183,6 +183,7 @@ class StubMutationObserver {
 function installEditingApis() {
   globalThis.Event = class { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } };
   globalThis.InputEvent = class extends globalThis.Event {};
+  globalThis.KeyboardEvent = class extends globalThis.Event {};
   globalThis.HTMLTextAreaElement = {
     prototype: {},
   };
