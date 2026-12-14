@@ -31,16 +31,20 @@
     return null;
   }
 
-  function composerHasPrompt(element, prompt) {
+  function composerHasPrompt(element, prompt, allowMissingFinalNewline = false) {
     if (!element) return false;
     const normalize = value => String(value ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ");
     const expected = normalize(prompt);
     if (!expected) return false;
+    const matches = value => {
+      const actual = normalize(value);
+      return actual === expected || (allowMissingFinalNewline && expected.endsWith("\n") && actual === expected.slice(0, -1));
+    };
     // Textareas expose value. ChatGPT and Gemini also render one paragraph
     // per logical line (including an empty P/BR for blank lines). innerText
     // adds CSS paragraph spacing and textContent drops the line separators.
     // Reconstruct only this observed, unambiguous editor structure.
-    if (typeof element.value === "string") return normalize(element.value) === expected;
+    if (typeof element.value === "string") return matches(element.value);
     const nodes = [...(element.childNodes ?? [])];
     if (nodes.length && nodes.every(node =>
       /^(P|DIV)$/i.test(node.tagName ?? "") &&
@@ -48,12 +52,12 @@
         child.nodeType === 3 || (child.tagName === "BR" && !node.textContent)
       )
     )) {
-      return normalize(nodes.map(node => node.textContent ?? "").join("\n")) === expected;
+      return matches(nodes.map(node => node.textContent ?? "").join("\n"));
     }
     // Other editor layouts may expose their actual line breaks via innerText.
     // Never accept concatenated textContent for a multiline prompt.
-    return normalize(element.innerText) === expected ||
-      (!expected.includes("\n") && normalize(element.textContent) === expected);
+    return matches(element.innerText) ||
+      (!expected.includes("\n") && matches(element.textContent));
   }
 
   // CDP's host poll clock drives pre-submit waits too. Page timers can be
@@ -80,7 +84,7 @@
     }, 20000, label + " conversation history did not stabilize");
   }
 
-  async function prepareNativeComposer(prompt, deadline, getComposer, getSend, selectors, options, label) {
+  async function prepareNativeComposer(prompt, deadline, getComposer, getSend, selectors, options, label, matchesPrompt = composerHasPrompt) {
     // Input can be safely retried only before any click, and only when the
     // composer was replaced or emptied. Never overwrite an unexpected draft.
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -90,7 +94,7 @@
         if (options.isCancelled?.()) throw new Error(label + " cancelled before submission");
       };
       cancelled();
-      if (!composerHasPrompt(target, prompt)) {
+      if (!matchesPrompt(target, prompt)) {
         const existing = String(target.value ?? target.textContent ?? "");
         if (existing.trim()) throw new Error(label + " composer already contains unexpected text; refusing overwrite");
         options.onPhase?.("input");
@@ -104,7 +108,7 @@
           target = await deadline.wait(() => {
             cancelled();
             const current = getComposer();
-            return composerHasPrompt(current, prompt) ? current : null;
+            return matchesPrompt(current, prompt) ? current : null;
           }, 6000, label + " composer did not retain the complete prompt");
         } catch (error) {
           const current = getComposer();
@@ -119,7 +123,7 @@
       const ready = await deadline.wait(() => {
         cancelled();
         const current = getComposer();
-        if (!composerHasPrompt(current, prompt)) return null;
+        if (!matchesPrompt(current, prompt)) return null;
         const send = getSend(current);
         return send ? {composer: current, send} : null;
       }, 15000, label + " verified prompt but Send did not become actionable");

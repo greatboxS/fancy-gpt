@@ -282,3 +282,37 @@ def test_observed_chatgpt_prompt_id_requires_exact_browser_post():
     request.url = "https://chatgpt.com/backend-api/f/conversation"
     request.method = "GET"
     assert _observed_chatgpt_prompt_id(request, prompt) is None
+
+
+@pytest.mark.parametrize("owned,changed,clicked,navigated,cleared", [
+    (True, False, False, False, True),
+    (True, True, False, False, False),
+    (True, False, True, False, False),
+    (True, False, False, True, False),
+    (False, False, False, False, False),
+])
+def test_gemini_cleanup_only_owns_exact_unsent_draft(owned, changed, clicked, navigated, cleared):
+    rt = Runtime()
+    d = DirectBrowserDriver(rt, endpoint="local")
+    d.start()
+    turn = d.begin_turn(request_id="draft", stage="focused", site="gemini")
+    lease = d._leases[turn.turn_id]
+    page = lease.page
+    if owned:
+        lease.gemini_draft = ("editor", page.url, "synthetic prompt")
+    lease.click_attempted = clicked
+    if navigated:
+        page.url += "/different"
+    fills = []
+    class Editor:
+        def evaluate(self, expr, prompt, **kwargs):
+            assert prompt == "synthetic prompt"
+            return not changed
+        def fill(self, value, **kwargs):
+            fills.append(value)
+    page.locator = lambda selector: Editor()
+    page.wait_for_timeout = lambda ms: None
+    d.close_turn(turn)
+    assert fills == ([""] if cleared else [])
+    assert page.closed
+    d.stop()

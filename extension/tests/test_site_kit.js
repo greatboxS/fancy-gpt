@@ -67,6 +67,18 @@ async function main() {
     assert(!k.composerHasPrompt(editor, "head  codeend"), "paragraph boundaries cannot disappear");
   });
 
+  await test("Gemini Quill permits only the observed missing terminal LF", () => {
+    loadAdapters(["site_gemini.js"], "gemini.google.com");
+    const editor = new StubElement("div", {class:"ql-editor", contentEditable:"true"});
+    for (const line of ["head", "  code", "end"]) editor.append(new StubElement("p", {text:line}));
+    const matches = globalThis.FancyGPTSites.gemini.composerHasPrompt;
+    assert(matches(editor, "head\n  code\nend\n"), "Quill terminal LF canonicalization");
+    assert(!matches(editor, "head\n code\nend\n"), "interior indentation must match");
+    assert(!matches(editor, "head\n  code\nend\n\n"), "do not drop multiple newlines");
+    assert(!matches(editor, "head\n  code\nother\n"), "suffix must match");
+    assert(!globalThis.FancyGPTSiteKit.composerHasPrompt(editor, "head\n  code\nend\n"), "other sites remain strict");
+  });
+
   await test("native preparation does not refill a complete prompt after fill error", async () => {
     loadAdapters([]);
     const k = globalThis.FancyGPTSiteKit;

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 import time
@@ -30,6 +31,7 @@ _ROUTES = {
     "kimi": ("https://www.kimi.com/", "https://www.kimi.com/", "https://www.kimi.com/chat/"),
     "glm": ("https://chat.z.ai/", "https://chat.z.ai/", "https://chat.z.ai/c/"),
 }
+_LOG = logging.getLogger(__name__)
 _ID = re.compile(r"[a-zA-Z0-9-]{8,64}\Z")
 
 # No extension API is installed or emulated globally. This tiny transport
@@ -188,6 +190,9 @@ class _Lease:
     click_completed: bool = False
     last_action_error: str | None = None
     observed_prompt_ids: set[str] = field(default_factory=set)
+    # Only a draft we wrote into a verified empty Gemini editor is ours.
+    # Keep it in memory for bounded pre-submit failure cleanup on this tab.
+    gemini_draft: tuple[str, str, str] | None = None
 
     def submission_diagnostics(self) -> dict:
         return {
@@ -374,8 +379,22 @@ class DirectBrowserDriver:
                         if lease.click_attempted:
                             raise RuntimeError("refusing to refill after submit was attempted")
                         lease.phase = "input"
+                        if turn.site == "gemini":
+                            # The editor may hydrate a saved draft between the
+                            # adapter's discovery and native input. Recheck.
+                            state = target.evaluate(
+                                """(e,p) => globalThis.FancyGPTSites.gemini.composerHasPrompt(e,p)
+                                    ? "matching" : ((e.value ?? e.textContent ?? "").trim() ? "occupied" : "empty")""",
+                                prompt, timeout=action_timeout,
+                            )
+                            if state == "occupied":
+                                raise RuntimeError("Gemini composer contains an unexpected draft before fill")
+                            if state == "empty":
+                                lease.gemini_draft = (snapshot["selector"], lease.page.url, prompt)
+                            elif state != "matching":
+                                raise RuntimeError("Gemini composer state unknown")
                         lease.fill_attempts += 1
-                        target.fill(prompt, timeout=action_timeout)
+                        target.fill(prompt, timeout=max(1, min(45000, (deadline-time.monotonic())*1000)))
                     elif action == "click":
                         if lease.click_attempted:
                             raise RuntimeError("refusing a second native submit")
@@ -387,8 +406,13 @@ class DirectBrowserDriver:
                             raise RuntimeError("conversation changed before native submit")
                         if lease.cancelled.is_set():
                             raise RuntimeError("native submit cancelled before click")
+                        verifier = (
+                            "(element,prompt) => globalThis.FancyGPTSites.gemini.composerHasPrompt(element,prompt)"
+                            if turn.site == "gemini" else
+                            "(element,prompt) => globalThis.FancyGPTSiteKit.composerHasPrompt(element,prompt)"
+                        )
                         if not composer.evaluate(
-                            "(element,prompt) => globalThis.FancyGPTSiteKit.composerHasPrompt(element,prompt)",
+                            verifier,
                             prompt, timeout=max(1, min(3000, (deadline-time.monotonic())*1000)),
                         ):
                             raise RuntimeError("composer changed before native submit; refusing click")
@@ -454,7 +478,33 @@ class DirectBrowserDriver:
         lease.cancelled.set()
         return True
 
+    @staticmethod
+    def _discard_unsent_gemini_draft(lease: _Lease) -> None:
+        # Never clean a draft after any possible submit; a timeout can follow
+        # a real click. Never touch a different tab, route or unknown text.
+        if (lease.gemini_draft is None or lease.click_attempted
+                or lease.accepted):
+            return
+        selector, url, prompt = lease.gemini_draft
+        if lease.page.url != url:
+            return
+        try:
+            editor = lease.page.locator(selector)
+            if editor.evaluate(
+                "(e,p) => globalThis.FancyGPTSites.gemini.composerHasPrompt(e,p)",
+                prompt, timeout=1500,
+            ):
+                editor.fill("", timeout=2000)
+                # Allow Quill's draft update to propagate before closing.
+                lease.page.wait_for_timeout(600)
+        except Exception:
+            # Cleanup is best effort and must not obscure the original error.
+            _LOG.warning("Could not discard owned unsent Gemini draft")
+
     def close_turn(self, turn: BrowserTurn) -> None:
         lease = self._leases.pop(turn.turn_id, None)
         if lease is not None and not lease.page.is_closed():
-            lease.page.close()
+            try:
+                self._discard_unsent_gemini_draft(lease)
+            finally:
+                lease.page.close()

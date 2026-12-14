@@ -42,6 +42,13 @@
     ],
   };
 
+  // Quill canonicalizes the editor after fill and removes its terminal
+  // paragraph newline. Live HIL verified exactly one missing LF, not a
+  // general whitespace rewrite. Use the same rule before and after trial click.
+  function geminiComposerHasPrompt(element, prompt) {
+    return composerHasPrompt(element, prompt, Boolean(element?.matches?.(".ql-editor")));
+  }
+
   function currentConversationId() {
     const match = location.pathname.match(/^\/app\/([a-zA-Z0-9-]+)/);
     return match ? match[1] : null;
@@ -217,7 +224,7 @@
     if (nativeSubmit) {
       const ready = await kit.prepareNativeComposer(prompt, deadline, getComposer,
         current => firstEnabled(SELECTORS.send, current.closest("form") ?? document) ?? firstEnabled(SELECTORS.send),
-        composerSelectors, options, "Gemini");
+        composerSelectors, options, "Gemini", geminiComposerHasPrompt);
       target = ready.composer;
       send = ready.send;
       baselineCount = responseNodes().length;
@@ -284,7 +291,7 @@
         // period, report the ambiguous submit rather than resending it.
         // If the editor cleared and the page is creating the conversation,
         // do not prematurely consume the user's remaining turn budget.
-        if (Date.now() - confirmStartedAt >= 30000 && composerHasPrompt(getComposer(), prompt)) {
+        if (Date.now() - confirmStartedAt >= 30000 && geminiComposerHasPrompt(getComposer(), prompt)) {
           throw new Error("Gemini submit uncertain: composer still retains the prompt");
         }
         return null;
@@ -405,6 +412,7 @@
     id: "gemini",
     freshUrl: "https://gemini.google.com/app",
     healthCheck,
+    composerHasPrompt: geminiComposerHasPrompt,
     executeTurn,
   };
 })();
