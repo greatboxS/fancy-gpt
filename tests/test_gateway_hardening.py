@@ -131,7 +131,9 @@ def test_same_idempotency_key_with_different_payload_is_rejected(tmp_path: Path)
 def test_failed_turn_releases_its_idempotency_key_for_retry(tmp_path: Path) -> None:
     provider = Provider()
     service = service_for(tmp_path, provider)
-    provider.envelope = {"type": "nonsense"}
+    # A text-only request may legitimately return arbitrary JSON. Use a
+    # recognized but malformed protocol envelope to exercise failure/retry.
+    provider.envelope = {"type": "message"}
 
     with pytest.raises(ValueError):
         service.execute(normalize_openai({"model": "fancy-gemini", "input": "hi"}), idempotency_key="key-2")
@@ -140,6 +142,15 @@ def test_failed_turn_releases_its_idempotency_key_for_retry(tmp_path: Path) -> N
     provider.envelope = {"type": "message", "text": "recovered"}
     result = service.execute(normalize_openai({"model": "fancy-gemini", "input": "hi"}), idempotency_key="key-2")
     assert result.text == "recovered"
+
+
+def test_text_only_turn_preserves_non_protocol_json(tmp_path: Path) -> None:
+    provider = Provider()
+    provider.envelope = {"type": "nonsense", "value": 42}
+    service = service_for(tmp_path, provider)
+    result = service.execute(normalize_openai({"model": "fancy-gemini", "input": "Return this JSON"}))
+    assert result.text == json.dumps(provider.envelope)
+    assert not result.tool_calls
 
 
 # -- uncertain submit / restart recovery -------------------------------------
