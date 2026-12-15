@@ -69,6 +69,35 @@ function geminiResponseActions() {
 }
 
 async function main() {
+
+  await test("managed ChatGPT composer validates exact text nodes, not rendered URL spacing", async () => {
+    loadAdapters(["site_chatgpt.js"]);
+    const verify = globalThis.FancyGPTSites.chatgpt.managedComposerHasPrompt;
+    const make = ({missing = false, extraSpace = false, duplicateChip = false, spacerCount = 1} = {}) => {
+      const composer = new StubElement("div", {id: "prompt-textarea", contentEditable: "true"});
+      const first = new StubElement("p");
+      first.append(new StubElement("span", {"app-mention-name": "customcommander", text: "CustomCommander"}));
+      if (duplicateChip) first.append(new StubElement("span", {"app-mention-name": "customcommander", text: "CustomCommander"}));
+      first.append(new StubElement("span", {text: " ".repeat(spacerCount)}));
+      first.append(new StubElement("span", {text: 'json={"url":"'}));
+      first.append(new StubElement("a", {text: (extraSpace ? " " : "") + "https://example.test/a"}));
+      first.append(new StubElement("span", {text: '"}'}));
+      const next = new StubElement("p", {text: missing ? "payload partia" : "payload partial"});
+      composer.append(first);
+      composer.append(next);
+      return composer;
+    };
+    const prompt = 'json={"url":"https://example.test/a"}\npayload partial';
+    assert(verify(make(), prompt, "CustomCommander"), "exact semantic text nodes validate despite rendered link spacing");
+    assert(verify(make({spacerCount:2}), prompt, "CustomCommander"), "native mention and keyboard may each contribute one leading separator");
+    assert(!verify(make({spacerCount:3}), prompt, "CustomCommander"), "extra third separator must fail");
+    assert(!verify(make({extraSpace:true}), prompt, "CustomCommander"), "real inserted space changes the prompt and must fail");
+    assert(!verify(make({missing:true}), prompt, "CustomCommander"), "truncated draft must fail");
+    assert(!verify(make({duplicateChip:true}), prompt, "CustomCommander"), "ambiguous app mention must fail");
+    assert(!verify(make(), prompt+" more", "CustomCommander"), "wrong request must fail");
+    assert(!verify(make(), prompt, "OtherApp"), "other app must fail");
+  });
+
   await test("chatgpt timeout includes composer submission readiness", async () => {
     loadAdapters(["site_chatgpt.js"]);
     const {send} = chatgptPage();

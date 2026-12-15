@@ -104,9 +104,33 @@
     if (app !== "CustomCommander" || !element) return false;
     const chips = element.querySelectorAll('[app-mention-name="customcommander"]');
     if (chips.length !== 1) return false;
-    const norm = s => String(s ?? "").replace(/\s+/g, " ").trim();
-    return norm(element.innerText).startsWith("CustomCommander ")
-      && norm(element.innerText).slice("CustomCommander ".length) === norm(prompt);
+    const normalize = s => String(s ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ");
+    const expected = normalize(prompt);
+    if (!expected) return false;
+    // innerText is presentation text: ChatGPT may render spacing around URLs
+    // that is absent from the actual rich-text node content. Never weaken
+    // byte-sensitive prompt matching by collapsing all whitespace.
+    const blocks = [...(element.childNodes ?? [])];
+    if (blocks.length && blocks.every(node => /^(P|DIV)$/i.test(node.tagName ?? ""))) {
+      const read = node => {
+        if (node.nodeType === 3) return node.nodeValue ?? "";
+        if (node.nodeType !== 1 && !node.tagName) return "";
+        if (node.getAttribute?.("app-mention-name") != null) return "";
+        if (node.tagName === "BR") return "";
+        return [...(node.childNodes ?? [])].map(read).join("");
+      };
+      const payload = normalize(blocks.map(read).join("\n"));
+      // Native mention insertion contributes one editor spacer and the
+      // keyboard input contributes another. Both belong to the app chip,
+      // before the requested prompt; no internal whitespace is normalized.
+      return [1, 2].some(count => {
+        const body = payload.slice(count);
+        return payload.startsWith(" ".repeat(count)) &&
+          (body === expected || (expected.endsWith("\n") && body === expected.slice(0, -1)));
+      });
+    }
+    // Minimal fallback for one-node editor. No fuzzy whitespace comparison.
+    return normalize(element.innerText) === "CustomCommander " + expected;
   }
   function promptTextMatches(text, prompt, app) {
     const normalize = value => String(value ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").trim();
