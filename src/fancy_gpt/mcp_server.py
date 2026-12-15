@@ -41,7 +41,21 @@ from .web.runtime import RuntimeContract, RuntimeRegistry
 from .web.sites import SiteContract, SiteRegistry
 from .web.transport import TransportContract, TransportRegistry
 
-mcp = MCPServer("fancy-gpt")
+mcp = MCPServer(
+    "fancy-gpt",
+    instructions=(
+        "For ordinary consultation, research, design advice, debugging, or independent "
+        "review whose result will be read by a caller, use ask_focused with natural "
+        "Markdown/text, even for complex questions (response_intent='deep'). "
+        "Read the returned answer field directly; do not require or parse model JSON. "
+        "Use run_request_automatic only when the caller needs a machine-validated "
+        "ResearchManifest/FinalReport and local evidence collection. "
+        "Keep structured project/team control-plane tools for their explicit contracts. "
+        "Use automatic tunnel selection unless an explicit route is required. "
+        "On failure inspect the recorded execution/request and raw response before "
+        "retrying; do not treat a format error as a transport timeout or blindly resubmit."
+    ),
+)
 _tunnel_locks_guard = threading.Lock()
 _tunnel_locks: dict[str, threading.Lock] = {}
 
@@ -104,8 +118,10 @@ def run_request_automatic(
     available tunnel compositions and applies request.tunnel_policy.
 
     Planner and final payloads remain structured because they drive research
-    and validation. For a short direct question that should be answered
-    naturally in one turn, use `ask_focused` instead.
+    and validation. For ordinary consultation or independent review consumed by an agent or
+    human, use `ask_focused` instead, even for deep questions. Select this
+    structured workflow only when machine-validated reports/local evidence
+    collection are required.
     """
     manager = _manager()
     root = Path(os.getenv("FANCY_GPT_WORKDIR", ".fancy-gpt"))
@@ -576,7 +592,10 @@ def ask_focused(
     tunnel_policy: str = "auto",
     site: str | None = None,
 ) -> FocusedAnswer:
-    """One-pass, natural-text-first answer for focused questions.
+    """Default for caller-consumed consultation, research, debugging and review.
+
+    Use response_intent="deep" for complex questions; length or complexity
+    alone does not require the structured review pipeline. Read answer directly.
 
     Unlike the automatic review workflow, this tool does not require JSON from
     the model; it preserves plain text/Markdown and accepts structured metadata

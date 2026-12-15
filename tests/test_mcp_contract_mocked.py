@@ -5,7 +5,11 @@ import importlib, sys, types
 def test_mcp_tool_surface_can_be_registered_without_real_transport(monkeypatch):
     registered=[]
     class FakeMCPServer:
-        def __init__(self,name): assert name=="fancy-gpt"
+        def __init__(self,name,*,instructions):
+            assert name=="fancy-gpt"
+            assert "use ask_focused" in instructions
+            assert "do not require or parse model JSON" in instructions
+            assert "only when" in instructions
         def tool(self):
             def deco(func): registered.append(func.__name__); return func
             return deco

@@ -2,8 +2,19 @@
 
 The MCP server is a thin typed gateway to `ReviewEngine`.
 
+## Default call path for Claude Code and Codex
+
+Use `ask_focused` for caller-consumed text, including deep technical reviews,
+consultation and research. Set `response_intent="deep"` for complexity, not
+a JSON output requirement. The MCP response is typed; consume its `answer`
+field directly as Markdown/text. Do not ask the model to emit a JSON wrapper.
+Use `run_request_automatic` only for machine-validated planner/final reports
+and local evidence collection; project/team contracts remain structured.
+Select the tunnel automatically unless a specific route is required.
+
 Tools:
 
+0. `ask_focused` — default one-pass natural-text consultation/review.
 1. `prepare_request` — manual/interactive planner start.
 2. `run_request_automatic` — automatic planner + final browser workflow.
 3. `submit_planner_result` — import planner ResearchManifest.
