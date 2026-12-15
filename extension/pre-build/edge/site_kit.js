@@ -681,7 +681,7 @@
   }
 
   // Stamped at export time; every adapter reports this one value.
-  const BUILD = "caeedf2c01eb";
+  const BUILD = "4f67d1253883";
 
   globalThis.FancyGPTSiteKit = {
     build: BUILD,

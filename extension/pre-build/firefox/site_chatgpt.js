@@ -96,7 +96,26 @@
     return null;
   }
 
-  function newestSubmittedUserTurnId(baseline, prompt = null) {
+  // A required app is a visible composer chip, not merely a name in the prompt.
+  // Only the managed path opts into this verifier; ordinary turns retain exact
+  // native composer matching.
+  function managedComposerHasPrompt(element, prompt, app) {
+    if (!app) return composerHasPrompt(element, prompt);
+    if (app !== "CustomCommander" || !element) return false;
+    const chips = element.querySelectorAll('[app-mention-name="customcommander"]');
+    if (chips.length !== 1) return false;
+    const norm = s => String(s ?? "").replace(/\s+/g, " ").trim();
+    return norm(element.innerText).startsWith("CustomCommander ")
+      && norm(element.innerText).slice("CustomCommander ".length) === norm(prompt);
+  }
+  function promptTextMatches(text, prompt, app) {
+    const normalize = value => String(value ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").trim();
+    if (normalize(text) === normalize(prompt)) return true;
+    if (app !== "CustomCommander") return false;
+    const norm = s => String(s ?? "").replace(/\s+/g, " ").trim();
+    return norm(text) === "CustomCommander " + norm(prompt);
+  }
+  function newestSubmittedUserTurnId(baseline, prompt = null, app = null) {
     const turns = turnElements();
     const lastKnown = prompt == null ? -1 : turns.findLastIndex(t => baseline.has(turnId(t)));
     if (prompt != null && baseline.size && lastKnown < 0) return null;
@@ -106,9 +125,8 @@
       if (prompt == null) return true;
       const content = turn.matches?.('[data-message-author-role="user"]')
         ? turn : turn.querySelector('[data-message-author-role="user"]');
-      const normalize = value => String(value ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").trim();
-      return normalize(content?.textContent) === normalize(prompt)
-        || normalize(content?.innerText) === normalize(prompt);
+      return promptTextMatches(content?.textContent, prompt, app)
+        || promptTextMatches(content?.innerText, prompt, app);
     });
     return freshUsers.length ? turnId(freshUsers[freshUsers.length - 1]) : null;
   }
@@ -157,13 +175,12 @@
       })).filter(x => x.id && x.container);
   }
 
-  function acceptedPromptAnchor(previousIds, prompt, verifiedId = null) {
-    const normalize = text => String(text ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").trim();
+  function acceptedPromptAnchor(previousIds, prompt, verifiedId = null, app = null) {
     const turns = acceptedPrompts();
     const lastKnown = turns.findLastIndex(x => previousIds.has(x.id));
     if (previousIds.size && lastKnown < 0) return null;
     const candidates = turns.slice(lastKnown + 1).filter(x => !previousIds.has(x.id)
-      && (verifiedId ? x.id === verifiedId : x.text && normalize(x.text.textContent) === normalize(prompt)));
+      && (verifiedId ? x.id === verifiedId : x.text && (promptTextMatches(x.text.textContent, prompt, app) || promptTextMatches(x.text.innerText, prompt, app))));
     if (candidates.length > 1) throw new Error("ambiguous ChatGPT accepted prompt");
     return candidates[0] ?? null;
   }
@@ -236,7 +253,7 @@
     let send = null;
     let target = composer;
     if (nativeSubmit) {
-      const ready = await kit.prepareNativeComposer(prompt, deadline, getComposer, sendControl, composerSelectors, options, "ChatGPT");
+      const ready = await kit.prepareNativeComposer(prompt, deadline, getComposer, sendControl, composerSelectors, options, "ChatGPT", (element, expected) => managedComposerHasPrompt(element, expected, options.requiredApp));
       target = ready.composer;
       send = ready.send;
     }
@@ -282,7 +299,7 @@
     const requirePromptAnchor = nativeSubmit;
     let dilPromptId = null;
     const findDILAnchor = () => {
-      const match = acceptedPromptAnchor(previousPromptIds, prompt, options.verifiedPromptId?.());
+      const match = acceptedPromptAnchor(previousPromptIds, prompt, options.verifiedPromptId?.(), options.requiredApp);
       if (match) {
         if (dilPromptId && dilPromptId !== match.id) throw new Error("ChatGPT accepted prompt identity changed");
         dilPromptId = match.id;
@@ -315,7 +332,7 @@
     const submissionEvidence = () => {
       if (nativeSubmit && findDILAnchor()) return {kind: "accepted-prompt"};
 
-      const userTurnId = newestSubmittedUserTurnId(baseline, nativeSubmit ? prompt : null);
+      const userTurnId = newestSubmittedUserTurnId(baseline, nativeSubmit ? prompt : null, options.requiredApp);
       if (userTurnId) return {kind: "user-turn", userTurnId};
       // For native actions, only a matching accepted prompt identifies this
       // submission. Network activity or cleared input cannot identify it.
@@ -469,7 +486,7 @@
     if (submittedUserTurnId == null && !dilPromptId) {
       try {
         submittedUserTurnId = await waitWithinDeadline(
-          () => (nativeSubmit && findDILAnchor()) ? "dil-prompt" : newestSubmittedUserTurnId(baseline, nativeSubmit ? prompt : null), 2000, "submitted user turn not visible yet"
+          () => (nativeSubmit && findDILAnchor()) ? "dil-prompt" : newestSubmittedUserTurnId(baseline, nativeSubmit ? prompt : null, options.requiredApp), 2000, "submitted user turn not visible yet"
         );
       } catch (_) { /* baseline fallback remains available */ }
     }
@@ -486,7 +503,7 @@
      * ends at all.
      */
     const requestedIdleLimit = Number(options?.idleTimeoutMs ?? 90000);
-    const idleLimitMs = Number.isFinite(requestedIdleLimit) ? Math.max(1000, requestedIdleLimit) : 90000;
+    const idleLimitMs = nativeSubmit && options.unboundedResponse ? Infinity : (Number.isFinite(requestedIdleLimit) ? Math.max(1000, requestedIdleLimit) : 90000);
     // Counted so a stall can say whether the unthrottled clock was reaching us
     // at all. If a turn stalls with zero ticks, the clock is the fault; if it
     // stalls despite ticks, the fault is in what we do when we wake.
@@ -551,7 +568,7 @@
       const fresh = [];
       const changed = [];
       const turns = turnElements();
-      if (nativeSubmit && submittedUserTurnId == null) submittedUserTurnId = newestSubmittedUserTurnId(baseline, prompt);
+      if (nativeSubmit && submittedUserTurnId == null) submittedUserTurnId = newestSubmittedUserTurnId(baseline, prompt, options.requiredApp);
       const anchorIndex = submittedUserTurnId == null
         ? -1
         : turns.findIndex(turn => turnId(turn) === submittedUserTurnId);
@@ -726,7 +743,7 @@
   }
 
   globalThis.FancyGPTSites = globalThis.FancyGPTSites ?? {};
-  globalThis.FancyGPTSites.chatgpt = {
+  globalThis.FancyGPTSites.chatgpt = {managedComposerHasPrompt,
     id: "chatgpt",
     freshUrl: "https://chatgpt.com/?temporary-chat=true",
     healthCheck,

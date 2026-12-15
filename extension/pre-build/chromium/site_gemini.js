@@ -329,7 +329,7 @@
     // can legitimately outrun any fixed deadline, and the page is the thing
     // that knows whether it is still working.
     const requestedIdleLimit = Number(options?.idleTimeoutMs ?? 90000);
-    const idleLimitMs = Number.isFinite(requestedIdleLimit) ? Math.max(1000, requestedIdleLimit) : 90000;
+    const idleLimitMs = nativeSubmit && options.unboundedResponse ? Infinity : (Number.isFinite(requestedIdleLimit) ? Math.max(1000, requestedIdleLimit) : 90000);
     const hardDeadline = nativeSubmit && options.eventDrivenResponse ? Infinity : deadline.deadlineAt;
     let lastActivityAt = Date.now();
     let lastNetworkActivityAt = null;

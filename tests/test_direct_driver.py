@@ -360,3 +360,41 @@ def test_native_response_uses_observer_liveness_not_absolute_deadline(monkeypatc
         assert len(page.dispatches) == 1
     finally:
         d.stop()
+
+
+def test_managed_generation_has_no_elapsed_or_idle_deadline(monkeypatch):
+    import fancy_gpt.browser.direct_driver as module
+    clock = [100.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module.time, "sleep", lambda _: clock.__setitem__(0, clock[0] + 3600))
+    rt = Runtime()
+    d = DirectBrowserDriver(rt, endpoint="local")
+    d.managed = True
+    d.start()
+    turn = d.begin_turn(request_id="long", stage="focused", site="chatgpt")
+    page = rt.pages[0]
+    snapshots = iter([
+        {"submitted": True, "phase": "running", "responseHeartbeat": 1},
+        {"submitted": True, "phase": "running", "responseHeartbeat": 1},
+        {"submitted": True, "result": {"ok": True, "text": "finished after hours"}},
+    ])
+    original = page.evaluate
+    page.evaluate = lambda expr, arg=None: next(snapshots) if ".poll(" in expr else original(expr, arg)
+    d.submit(turn, "long task")
+    assert d.wait_for_response(turn, timeout_s=5).text == "finished after hours"
+    assert clock[0] >= 7300
+    assert not page.cancelled
+    assert page.dispatches[0]["unboundedResponse"] is True
+    d.stop()
+
+
+def test_managed_uncertain_click_preserves_tab():
+    rt = Runtime()
+    d = DirectBrowserDriver(rt, endpoint="local")
+    d.managed = True
+    d.start()
+    turn = d.begin_turn(request_id="uncertain", stage="focused", site="chatgpt")
+    d._leases[turn.turn_id].click_attempted = True
+    d.stop()
+    assert not rt.pages[0].closed
+    assert not rt.pages[0].cancelled

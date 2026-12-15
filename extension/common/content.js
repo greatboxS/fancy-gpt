@@ -197,6 +197,8 @@ ext.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           verifiedPromptId: directTransport?.verifiedPromptId,
           eventDrivenResponse: Boolean(directTransport && message.eventDrivenResponse),
           idleTimeoutMs: directTransport && message.eventDrivenResponse ? message.responseIdleTimeoutMs : undefined,
+          unboundedResponse: Boolean(directTransport && message.unboundedResponse),
+          requiredApp: directTransport ? message.requiredApp : undefined,
           onResponsePoll: directTransport?.onResponsePoll,
           continuing: Boolean(message.continuing),
           temporary: Boolean(message.temporary),

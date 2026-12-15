@@ -368,6 +368,28 @@ def ask_cmd(
     typer.echo(answer.model_dump_json(indent=2))
 
 
+@app.command("managed-turn")
+def managed_turn(
+    input_file: Annotated[Path, typer.Option("--input", exists=True, dir_okay=False)],
+    workdir: Annotated[Path, typer.Option("--workdir")],
+    output: Annotated[Path, typer.Option("--output")],
+) -> None:
+    """Run one managed task; caller owns persistent process lifecycle."""
+    from .managed import ManagedTask, run
+    task = ManagedTask.model_validate_json(input_file.read_text(encoding="utf-8"))
+    state = run(task, workdir=workdir, output=output)
+    typer.echo(json.dumps({"state": state["state"], "request_id": state.get("request_id")}))
+    if state["state"] != "completed":
+        raise typer.Exit(1)
+
+
+@app.command("managed-health")
+def managed_health() -> None:
+    """Advertise managed route readiness without a model call."""
+    from .managed import health
+    typer.echo(json.dumps(health()))
+
+
 @clients_app.command("list")
 def clients_list() -> None:
     registry = MCPClientRegistry()

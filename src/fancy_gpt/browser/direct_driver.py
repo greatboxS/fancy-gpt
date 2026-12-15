@@ -8,7 +8,10 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from importlib.resources import files
-from typing import Any
+from typing import Any, Callable
+from contextlib import nullcontext
+from pathlib import Path
+from fancy_gpt.file_lock import exclusive_file_lock
 from urllib.parse import urlsplit
 
 from fancy_gpt.browser.base import BrowserResponse, BrowserTurn
@@ -185,6 +188,7 @@ class _Lease:
     reason: str = "cancelled"
     progress: str | None = None
     accepted: bool = False
+    terminal: bool = False
     phase: str = "composer-discovery"
     fill_attempts: int = 0
     click_attempted: bool = False
@@ -220,10 +224,21 @@ class DirectBrowserDriver:
     # Explicit site_health remains available for standalone diagnostics.
     validates_site_on_turn = True
 
-    def __init__(self, runtime: PageRuntime, *, endpoint: str, max_concurrent_turns: int = 5) -> None:
+    def __init__(self, runtime: PageRuntime, *, endpoint: str, max_concurrent_turns: int = 5,
+                 managed: bool = False, required_app: str | None = None,
+                 state_callback: Callable[[dict], None] | None = None,
+                 cancel_requested: Callable[[], bool] | None = None,
+                 focus_lock: Path | None = None) -> None:
         self.runtime = runtime
         self.endpoint = endpoint
         self.max_concurrent_turns = max_concurrent_turns
+        self.managed = managed
+        self.required_app = required_app
+        self.state_callback = state_callback
+        self.cancel_requested = cancel_requested
+        self.focus_lock = focus_lock
+        if required_app and (not managed or required_app != "CustomCommander"):
+            raise ValueError("unsupported managed app")
         self._leases: dict[str, _Lease] = {}
         self._started = False
 
@@ -288,6 +303,10 @@ class DirectBrowserDriver:
         if len(self._leases) >= self.max_concurrent_turns:
             raise RuntimeError("direct browser capacity reached")
         site = site or "chatgpt"
+        if self.managed and site not in {"chatgpt", "gemini"}:
+            raise ValueError("managed unbounded response unsupported for site")
+        if self.required_app and site != "chatgpt":
+            raise ValueError("required app supported only on ChatGPT")
         started_at = time.monotonic()
         page = self._open(site, task_url(site, conversation_mode, conversation_id))
         turn = BrowserTurn(
@@ -309,6 +328,38 @@ class DirectBrowserDriver:
         # A single dispatch below is the only possible submission.
         lease.prompt = prompt
         lease.submitted = True
+
+    def _publish_managed_state(self, lease: _Lease) -> None:
+        if not self.state_callback:
+            return
+        path = urlsplit(lease.page.url).path
+        identity = path.rstrip("/").rsplit("/", 1)[-1]
+        prefix = "/app/" if lease.turn.site == "gemini" else "/c/"
+        conversation = identity if path.startswith(prefix) and _ID.fullmatch(identity) else None
+        self.state_callback({
+            "turn_id": lease.turn.turn_id,
+            "conversation_id": conversation,
+            "accepted": lease.accepted,
+            "click_attempted": lease.click_attempted,
+            "phase": lease.phase,
+            "partial_text": lease.progress,
+        })
+
+    def _fill_managed_app(self, lease: _Lease, target: Any, prompt: str) -> None:
+        # Only operate on this leased page. Verify the real mention chip and
+        # entire prompt again immediately before the existing native send.
+        page = lease.page
+        page.bring_to_front()
+        target.click(timeout=8000)
+        page.keyboard.type("@CustomCommander")
+        choice = page.get_by_role("button").filter(has=page.get_by_text("CustomCommander", exact=True)).filter(visible=True)
+        choice.click(timeout=10000)
+        editor = page.get_by_role("textbox", name="Ask ChatGPT")
+        editor.wait_for(state="visible", timeout=10000)
+        if editor.locator('[app-mention-name="customcommander"]').count() != 1:
+            raise RuntimeError("PLUGIN_UNAVAILABLE: verified CustomCommander chip missing")
+        editor.press("End")
+        page.keyboard.insert_text(" " + prompt)
 
     def wait_for_response(self, turn: BrowserTurn, *, timeout_s: float) -> BrowserResponse:
         lease = self._leases[turn.turn_id]
@@ -344,6 +395,8 @@ class DirectBrowserDriver:
             "generationEpoch": turn.generation_epoch,
             "eventDrivenResponse": event_driven,
             "responseIdleTimeoutMs": max(1000, int(timeout_s * 1000)),
+            "unboundedResponse": self.managed,
+            "requiredApp": self.required_app,
         })
         cancel_sent = False
         response_heartbeat = None
@@ -355,6 +408,8 @@ class DirectBrowserDriver:
         # ordinary turns. A cancelled generation must never look successful.
         while time.monotonic() < deadline:
             self._assert_site(lease.page, turn.site or "chatgpt")
+            if self.cancel_requested and self.cancel_requested():
+                lease.cancelled.set()
             if lease.cancelled.is_set() and not cancel_sent:
                 lease.page.evaluate("() => globalThis.FancyGPTDirect.cancel()")
                 cancel_sent = True
@@ -372,10 +427,16 @@ class DirectBrowserDriver:
             lease.accepted = lease.accepted or bool(snapshot.get("submitted"))
             heartbeat = snapshot.get("responseHeartbeat")
             if event_driven and lease.accepted and not cancel_sent:
-                if not was_accepted or heartbeat != response_heartbeat:
+                if self.managed:
+                    # No model-duration or inactivity deadline. Only a proven
+                    # terminal response or explicit cancellation ends a turn.
+                    deadline = float("inf")
+                elif not was_accepted or heartbeat != response_heartbeat:
                     deadline = time.monotonic() + max(5.0, timeout_s)
                 response_heartbeat = heartbeat
             lease.phase = snapshot.get("phase") or lease.phase
+            if self.managed:
+                self._publish_managed_state(lease)
             if snapshot.get("clickPending") and not cancel_sent:
                 # Locator actions re-resolve on rerender and wait for the
                 # actual enabled/actionable control. Verify the composer again
@@ -409,35 +470,43 @@ class DirectBrowserDriver:
                             elif state != "matching":
                                 raise RuntimeError("Gemini composer state unknown")
                         lease.fill_attempts += 1
-                        target.fill(prompt, timeout=max(1, min(45000, (deadline-time.monotonic())*1000)))
+                        with exclusive_file_lock(self.focus_lock) if self.focus_lock else nullcontext():
+                            if self.required_app:
+                                self._fill_managed_app(lease, target, prompt)
+                            else:
+                                target.fill(prompt, timeout=max(1, min(45000, (deadline-time.monotonic())*1000)))
                     elif action == "click":
                         if lease.click_attempted:
                             raise RuntimeError("refusing a second native submit")
                         lease.phase = "submit"
                         composer = lease.page.locator(snapshot["composerSelector"])
-                        target.click(trial=True, timeout=action_timeout)
-                        self._assert_site(lease.page, turn.site or "chatgpt")
-                        if turn.conversation_id and urlsplit(lease.page.url).path.rstrip("/") != urlsplit(task_url(turn.site or "chatgpt", turn.conversation_mode, turn.conversation_id)).path.rstrip("/"):
-                            raise RuntimeError("conversation changed before native submit")
-                        if lease.cancelled.is_set():
-                            raise RuntimeError("native submit cancelled before click")
-                        verifier = (
-                            "(element,prompt) => globalThis.FancyGPTSites.gemini.composerHasPrompt(element,prompt)"
-                            if turn.site == "gemini" else
-                            "(element,prompt) => globalThis.FancyGPTSiteKit.composerHasPrompt(element,prompt)"
-                        )
-                        if not composer.evaluate(
-                            verifier,
-                            prompt, timeout=max(1, min(3000, (deadline-time.monotonic())*1000)),
-                        ):
-                            raise RuntimeError("composer changed before native submit; refusing click")
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError("native submit deadline expired")
-                        # Fence before the side-effecting action, including when
-                        # the browser reports a timeout after issuing the click.
-                        lease.click_attempted = True
-                        target.click(timeout=max(1, min(8000, (deadline-time.monotonic())*1000)))
-                        lease.click_completed = True
+                        with exclusive_file_lock(self.focus_lock) if self.focus_lock else nullcontext():
+                            target.click(trial=True, timeout=action_timeout)
+                            self._assert_site(lease.page, turn.site or "chatgpt")
+                            if turn.conversation_id and urlsplit(lease.page.url).path.rstrip("/") != urlsplit(task_url(turn.site or "chatgpt", turn.conversation_mode, turn.conversation_id)).path.rstrip("/"):
+                                raise RuntimeError("conversation changed before native submit")
+                            if lease.cancelled.is_set() or (self.cancel_requested and self.cancel_requested()):
+                                raise RuntimeError("native submit cancelled before click")
+                            verifier = (
+                                "(element,prompt) => globalThis.FancyGPTSites.gemini.composerHasPrompt(element,prompt)"
+                                if turn.site == "gemini" else
+                                ("(element,prompt) => globalThis.FancyGPTSites.chatgpt.managedComposerHasPrompt(element,prompt,'CustomCommander')"
+                                      if self.required_app else "(element,prompt) => globalThis.FancyGPTSiteKit.composerHasPrompt(element,prompt)")
+                            )
+                            if not composer.evaluate(
+                                verifier,
+                                prompt, timeout=max(1, min(3000, (deadline-time.monotonic())*1000)),
+                            ):
+                                raise RuntimeError("composer changed before native submit; refusing click")
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError("native submit deadline expired")
+                            # Fence before the side-effecting action, including when
+                            # the browser reports a timeout after issuing the click.
+                            lease.click_attempted = True
+                            if self.managed:
+                                self._publish_managed_state(lease)
+                            target.click(timeout=max(1, min(8000, (deadline-time.monotonic())*1000)))
+                            lease.click_completed = True
                     else:
                         raise RuntimeError("unknown direct input action")
                 except Exception as exc:
@@ -447,6 +516,7 @@ class DirectBrowserDriver:
             result = snapshot.get("result")
             if result is not None:
                 if result.get("cancelled") or lease.cancelled.is_set():
+                    lease.terminal = bool(result.get("stoppedGeneration"))
                     raise BrowserTurnCancelled(
                         reason=lease.reason, partial_text=str(result.get("text") or ""),
                         stopped_generation=bool(result.get("stoppedGeneration")),
@@ -462,6 +532,7 @@ class DirectBrowserDriver:
                         captures=diagnostics.get("streams"), bodies=diagnostics.get("streamBodies"))
                     if decoded is None or not decoded.trustworthy or not decoded.text:
                         raise RuntimeError("direct adapter returned no trustworthy response")
+                lease.terminal = True
                 return BrowserResponse(
                     turn_id=turn.turn_id, text=text,
                     response_identity=str(result.get("responseIdentity") or turn.turn_id),
@@ -474,7 +545,7 @@ class DirectBrowserDriver:
         # A lost response observer is not a model completion or a request
         # rejection. Do not issue Stop after a confirmed native submission.
         # The caller still owns tab cleanup and explicit cancellation.
-        if not (event_driven and lease.accepted):
+        if not (event_driven and lease.accepted) and not (self.managed and lease.click_attempted):
             try:
                 lease.page.evaluate("() => globalThis.FancyGPTDirect.cancel()")
             except Exception:
@@ -524,6 +595,10 @@ class DirectBrowserDriver:
     def close_turn(self, turn: BrowserTurn) -> None:
         lease = self._leases.pop(turn.turn_id, None)
         if lease is not None and not lease.page.is_closed():
+            if self.managed and lease.click_attempted and not lease.terminal:
+                # A lost observer is not permission to stop or close a turn
+                # that may still be working. Leave the owned tab for recovery.
+                return
             try:
                 self._discard_unsent_gemini_draft(lease)
             finally:

@@ -81,3 +81,31 @@ interleaving messages in one provider conversation.
 Legacy `conversation_mode: temporary` maps to `chat_policy: temporary`.
 Legacy explicit `conversation_id` is bound to the resolved chat. Persistent
 requests without new fields join the repository's default session.
+
+## External managed one-turn contract (v1)
+
+A persistent job runner can invoke `fancy-gpt managed-turn --input REQUEST --workdir STORE --output OUTPUT`.
+This additive interface uses the existing one-pass coordinator and session store;
+it does not replace legacy CLI or MCP workflows. The request contains prompt,
+repo_root, site, chat_policy, optional session_id/chat_id, and optional
+required_app. The output directory is single-use. Atomic snapshot.json updates
+report queued/preparing/submitting/running/completed/blocked/submission_uncertain,
+acceptance, exact conversation identity, and natural-text progress/answer.
+An explicit cancel marker requests cooperative cancellation.
+
+The supported managed route is chrome-cdp-local (ChatGPT and Gemini; Gemini
+does not support provider-temporary). Browser permits are shared across managed
+processes, with an operator-configurable resource limit
+FANCY_GPT_MANAGED_SLOTS (default five), not a reviewer/team size. The same saved
+chat is serialized via the existing chat operation lock. Accepted turns have
+neither a total-generation deadline nor an inactivity deadline. Connection
+and composer/acceptance operations retain finite technical budgets. A possibly
+submitted turn must not be automatically stopped or sent again. An unresolved
+saved-chat submission is fenced against subsequent managed turns pending
+reconciliation; automatic observer recovery is not implemented.
+
+`fancy-gpt managed-health` reports the contract and transport without starting
+a generation. App selection, authentication and actual plugin invocation are
+distinct; transport health is not proof of tool-enabled execution. The managed
+adapter's verified composer guard may block on an unexpected draft, without
+overwriting it. Legacy clients retain their existing timeout policies.
