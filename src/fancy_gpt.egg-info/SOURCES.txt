@@ -27,6 +27,7 @@ src/fancy_gpt/gateway_trace.py
 src/fancy_gpt/gateway_usage.py
 src/fancy_gpt/inspection.py
 src/fancy_gpt/io.py
+src/fancy_gpt/managed.py
 src/fancy_gpt/mcp_clients.py
 src/fancy_gpt/mcp_server.py
 src/fancy_gpt/models.py
