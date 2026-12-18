@@ -43,10 +43,49 @@
   };
 
   // Quill canonicalizes the editor after fill and removes its terminal
-  // paragraph newline. Live HIL verified exactly one missing LF, not a
-  // general whitespace rewrite. Use the same rule before and after trial click.
+  // paragraph newline, and Gemini converts @mentions (e.g. @CustomCommander)
+  // into <span class="inline-chip" data-chip-raw-text="@CustomCommander">.
+  // Reconstruct exact rich-text nodes + chip raw text without fuzzy whitespace
+  // collapsing, and use the same rule before and after trial click.
   function geminiComposerHasPrompt(element, prompt) {
-    return composerHasPrompt(element, prompt, Boolean(element?.matches?.(".ql-editor")));
+    const isQuill = Boolean(element?.matches?.(".ql-editor"));
+    if (composerHasPrompt(element, prompt, isQuill)) return true;
+    if (!element) return false;
+    const normalize = value => String(value ?? "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ");
+    const expected = normalize(prompt);
+    if (!expected) return false;
+    const blocks = [...(element.childNodes ?? [])];
+    if (!blocks.length || !blocks.every(node => /^(P|DIV)$/i.test(node.tagName ?? ""))) {
+      return false;
+    }
+    let hasChip = false;
+    const readBlock = block => {
+      const children = [...(block.childNodes ?? [])];
+      if (!children.length) return block.textContent ?? "";
+      let out = "";
+      for (const child of children) {
+        if (child.nodeType === 3) {
+          out += child.nodeValue ?? "";
+        } else if (child.tagName === "BR" && !block.textContent) {
+          // Empty paragraph placeholder BR.
+        } else if (child.getAttribute?.("data-chip-raw-text") != null) {
+          hasChip = true;
+          out += String(child.getAttribute("data-chip-raw-text"));
+        } else {
+          return null;
+        }
+      }
+      return out;
+    };
+    const lines = [];
+    for (const block of blocks) {
+      const line = readBlock(block);
+      if (line === null) return false;
+      lines.push(line);
+    }
+    if (!hasChip) return false;
+    const actual = normalize(lines.join("\n"));
+    return actual === expected || (isQuill && expected.endsWith("\n") && actual === expected.slice(0, -1));
   }
 
   function currentConversationId() {

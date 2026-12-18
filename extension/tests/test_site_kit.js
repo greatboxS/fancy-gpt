@@ -79,6 +79,26 @@ async function main() {
     assert(!globalThis.FancyGPTSiteKit.composerHasPrompt(editor, "head\n  code\nend\n"), "other sites remain strict");
   });
 
+  await test("Gemini composer verifies inline @mention chips via data-chip-raw-text", () => {
+    loadAdapters(["site_gemini.js"], "gemini.google.com");
+    const editor = new StubElement("div", {class: "ql-editor", contentEditable: "true"});
+    const p1 = new StubElement("p");
+    const chip = new StubElement("span", {class: "inline-chip", "data-chip-raw-text": "@CustomCommander", text: "\ufeffCustomCommander\ufeff"});
+    p1.append(chip);
+    p1.append({nodeType: 3, nodeValue: " review diff", textContent: " review diff"});
+    const p2 = new StubElement("p");
+    p2.append(new StubElement("br"));
+    const p3 = new StubElement("p", {text: "line 2"});
+    editor.append(p1);
+    editor.append(p2);
+    editor.append(p3);
+    const matches = globalThis.FancyGPTSites.gemini.composerHasPrompt;
+    assert(matches(editor, "@CustomCommander review diff\n\nline 2"), "exact chip + multiline prompt");
+    assert(matches(editor, "@CustomCommander review diff\n\nline 2\n"), "Quill trailing LF allowed with chip");
+    assert(!matches(editor, "@OtherApp review diff\n\nline 2"), "different chip raw text rejected");
+    assert(!matches(editor, "@CustomCommander  review diff\n\nline 2"), "whitespace tampering rejected");
+  });
+
   await test("native preparation does not refill a complete prompt after fill error", async () => {
     loadAdapters([]);
     const k = globalThis.FancyGPTSiteKit;
